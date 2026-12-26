@@ -12,7 +12,7 @@ Pi runs tool calls without built-in permission prompts. `pi-auto-guard` sits on 
 pi install npm:pi-auto-guard
 ```
 
-![pi-auto-guard inline approval card and outbound DLP block](media/demo.png)
+![pi-auto-guard blocking .env and prompting before git push inside Pi](media/demo.png)
 
 - **0ms/$0 fast path** — workspace reads, deterministic checks, and clean built-in tool outputs skip the reviewer model completely (`outputMode: "hybrid"` by default).
 - **Inline approvals that stick** — `Allow once`, `Allow for session`, `Allow for project`, `Deny`, or `Deny with note...` right inside `tool_call`.
