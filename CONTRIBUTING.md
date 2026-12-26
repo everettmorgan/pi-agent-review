@@ -31,7 +31,7 @@ npm test            # vitest
 
 Bump `version` in `package.json`, tag `vX.Y.Z` on `main`, push the tag, and
 publish a GitHub release. Publishing a release runs `.github/workflows/publish.yml`,
-which publishes to npm when the `NPM_TOKEN` repository secret is set. The npm
+which publishes to npm via npm Trusted Publishing (OIDC) with provenance. The npm
 package carries the `pi-package` keyword, so it also appears on pi.dev/packages.
 
 Install a release with either:
