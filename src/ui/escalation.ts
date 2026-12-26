@@ -6,7 +6,8 @@ import {isRecord} from '../shared/guards.ts';
 export type EscalationOutcome =
 	| {action: 'allow-once'}
 	| {action: 'allow-session'; rule: SessionRule}
-	| {action: 'deny'}
+	| {action: 'allow-project'; rule: SessionRule; pattern: string}
+	| {action: 'deny'; note?: string}
 	| {action: 'aborted'};
 
 export type EscalationContext = {
@@ -14,6 +15,7 @@ export type EscalationContext = {
 	signal?: AbortSignal;
 	ui: {
 		select(title: string, options: string[], opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
+		input?(title: string, placeholder?: string, opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
 	};
 };
 
@@ -23,12 +25,50 @@ export type EscalationParams = {
 	rationale: string;
 	saferAlternative?: string;
 	sessionRule: SessionRule;
+	canPersistProject?: boolean;
+	promptTimeoutMs?: number;
+};
+
+type BuiltOptions = {
+	options: string[];
+	allowOnce: string;
+	allowSession: string;
+	allowProject: string | undefined;
+	denyWithNote: string | undefined;
+	projectPattern: string | undefined;
 };
 
 // eslint-disable-next-line no-control-regex, regexp/no-control-character, regexp/no-obscure-range
 const ansiPattern = /\u{1B}\[[0-9;?]*[ -\/]*[@-~]/gv;
 // eslint-disable-next-line no-control-regex, regexp/no-control-character
 const controlPattern = /[\u{0}-\u{8}\v\f\u{E}-\u{1F}\u{7F}]/gv;
+
+function escapeRegexLiteral(text: string): string {
+	// eslint-disable-next-line no-useless-escape, regexp/no-useless-escape
+	return text.replaceAll(/[\$\(\)\*\+\.\?\[\\\]\^\{\|\}]/gv, String.raw`\$&`);
+}
+
+const bashPrefixTail = String.raw`(?:\s+[^\n\r$&();<>` + '`|]*)?$';
+
+export function deriveProjectRulePattern(rule: SessionRule): string | undefined {
+	switch (rule.kind) {
+		case 'bash-prefix': {
+			return `^(?:bash|powershell):${escapeRegexLiteral(rule.prefix)}${bashPrefixTail}`;
+		}
+
+		case 'bash-exact': {
+			return `^(?:bash|powershell):${escapeRegexLiteral(rule.command)}$`;
+		}
+
+		case 'tool-dir': {
+			return `^${escapeRegexLiteral(rule.toolName)}:${escapeRegexLiteral(rule.directory)}(?:/|$)`;
+		}
+
+		case 'tool': {
+			return `^${escapeRegexLiteral(rule.toolName)}$`;
+		}
+	}
+}
 
 export function sanitizeDisplayText(text: string, maxLength: number): string {
 	const cleaned = text
@@ -86,11 +126,12 @@ export function formatArgsPreview(toolName: string, input: unknown): string {
 	return previewWithTruncation(serialized.replaceAll(ansiPattern, '').replaceAll(controlPattern, ''), 800);
 }
 
-function buildDialogOptions(signal: AbortSignal | undefined): ExtensionUIDialogOptions {
+function buildDialogOptions(signal: AbortSignal | undefined, timeoutMs: number | undefined): ExtensionUIDialogOptions {
 	// Include blockedKind for pi v1.x hosts; pi 0.80.x ignores unknown dialog options.
-	const options = {
+	const options: ExtensionUIDialogOptions & {blockedKind?: 'permission'} = {
 		blockedKind: 'permission',
 		...((signal !== undefined) && {signal}),
+		...((timeoutMs !== undefined && timeoutMs > 0) && {timeout: timeoutMs}),
 	};
 	return options;
 }
@@ -114,28 +155,79 @@ function buildEscalationTitle(cwd: string, params: EscalationParams): string {
 	return lines.join('\n');
 }
 
-export async function promptUserEscalation(context: EscalationContext, params: EscalationParams): Promise<EscalationOutcome> {
-	const allowOnceOption = 'Allow once';
-	const allowSessionOption = `Allow for session: ${sanitizeDisplayText(params.sessionRule.label, 120)}`;
-	const denyOption = 'Deny';
+function buildOptions(params: EscalationParams, hasInput: boolean): BuiltOptions {
+	const label = sanitizeDisplayText(params.sessionRule.label, 120);
+	const allowOnce = 'Allow once';
+	const allowSession = `Allow for session: ${label}`;
+	const projectPattern = params.canPersistProject === true ? deriveProjectRulePattern(params.sessionRule) : undefined;
+	const allowProject = projectPattern === undefined ? undefined : `Allow for project: ${label}`;
+	const denyWithNote = hasInput ? 'Deny with note...' : undefined;
+	const options = [allowOnce, allowSession];
+	if (allowProject !== undefined) {
+		options.push(allowProject);
+	}
 
-	const choice = await context.ui.select(
-		buildEscalationTitle(context.cwd, params),
-		[allowOnceOption, allowSessionOption, denyOption],
-		buildDialogOptions(context.signal),
-	);
+	options.push('Deny');
+	if (denyWithNote !== undefined) {
+		options.push(denyWithNote);
+	}
 
-	if (choice === allowOnceOption) {
+	return {
+		options, allowOnce, allowSession, allowProject, denyWithNote, projectPattern,
+	};
+}
+
+async function resolveDenyWithNote(
+	context: EscalationContext,
+	dialogOptions: ExtensionUIDialogOptions,
+): Promise<EscalationOutcome> {
+	const note = await context.ui.input?.('Guidance for the agent (why you declined):', 'e.g. run against staging instead', dialogOptions);
+	const trimmed = note?.trim();
+	return trimmed !== undefined && trimmed !== '' ? {action: 'deny', note: trimmed} : {action: 'deny'};
+}
+
+function resolveAllowChoice(params: EscalationParams, built: BuiltOptions, choice: string | undefined): EscalationOutcome | undefined {
+	if (choice === built.allowOnce) {
 		return {action: 'allow-once'};
 	}
 
-	if (choice === allowSessionOption) {
+	if (choice === built.allowSession) {
 		return {action: 'allow-session', rule: params.sessionRule};
 	}
 
-	if (choice === undefined && context.signal?.aborted === true) {
-		return {action: 'aborted'};
+	if (choice !== undefined && choice === built.allowProject && built.projectPattern !== undefined) {
+		return {action: 'allow-project', rule: params.sessionRule, pattern: built.projectPattern};
 	}
 
-	return {action: 'deny'};
+	return undefined;
+}
+
+async function resolveChoice(
+	context: EscalationContext,
+	params: EscalationParams,
+	built: BuiltOptions,
+	choice: string | undefined,
+	dialogOptions: ExtensionUIDialogOptions,
+): Promise<EscalationOutcome> {
+	const allowed = resolveAllowChoice(params, built, choice);
+	if (allowed !== undefined) {
+		return allowed;
+	}
+
+	if (choice !== undefined && choice === built.denyWithNote) {
+		return resolveDenyWithNote(context, dialogOptions);
+	}
+
+	return choice === undefined && context.signal?.aborted === true ? {action: 'aborted'} : {action: 'deny'};
+}
+
+export async function promptUserEscalation(context: EscalationContext, params: EscalationParams): Promise<EscalationOutcome> {
+	const built = buildOptions(params, typeof context.ui.input === 'function');
+	const dialogOptions = buildDialogOptions(context.signal, params.promptTimeoutMs);
+	const choice = await context.ui.select(
+		buildEscalationTitle(context.cwd, params),
+		built.options,
+		dialogOptions,
+	);
+	return resolveChoice(context, params, built, choice, dialogOptions);
 }

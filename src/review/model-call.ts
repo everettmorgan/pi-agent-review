@@ -1,22 +1,28 @@
 import {
 	type Api,
+	type Context,
 	type Message,
 	type Model,
+	type ProviderStreamOptions,
 	type Tool,
 	type ToolCall,
 } from '@earendil-works/pi-ai';
-import {complete} from '@earendil-works/pi-ai/compat';
-import type {AgentReviewConfig} from '../config.ts';
+import {complete as compatComplete} from '@earendil-works/pi-ai/compat';
+import {parseModelSpec, type AgentReviewConfig} from '../config.ts';
 import {isNonEmptyString} from '../shared/guards.ts';
 import {joinTextParts} from '../shared/messages.ts';
 import type {ParseResult} from './decision.ts';
-import {forcedToolChoice} from './tool-support.ts';
+import type {NativeClassifierRegistry} from './native-classifier.ts';
+import {disableThinkingOptions, forcedToolChoice} from './tool-support.ts';
+
+type RegistryComplete = (model: Model<Api>, context: Context, options?: ProviderStreamOptions) => Promise<CompleteResponse>;
 
 export type ReviewerContext = {
 	model: Model<Api> | undefined;
-	modelRegistry: {
+	modelRegistry: NativeClassifierRegistry & {
 		getApiKeyAndHeaders(model: Model<Api>): Promise<{ok: true; apiKey?: string; headers?: Record<string, string>} | {ok: false; error: string}>;
 		find(provider: string, model: string): Model<Api> | undefined;
+		complete?: RegistryComplete;
 	};
 	signal?: AbortSignal;
 };
@@ -47,6 +53,7 @@ export type ResolvedReviewerModel = {
 };
 
 type ResolveResult = {ok: true; value: ResolvedReviewerModel} | {ok: false; error: string};
+type ModelSpec = {provider: string; model: string};
 
 type TimeoutHandle = {
 	signal: AbortSignal;
@@ -54,6 +61,10 @@ type TimeoutHandle = {
 	isParentAborted: () => boolean;
 	cleanup: () => void;
 };
+
+type CompleteResponse = Awaited<ReturnType<typeof compatComplete>>;
+
+const reviewerSessionId = 'agent-review:default';
 
 function reviewCost(response: {usage?: {cost?: {total?: number}}}): number {
 	return response.usage?.cost?.total ?? 0;
@@ -67,22 +78,54 @@ export function extractTextResponse(response: {content: Array<{type: string; tex
 	return joinTextParts(response.content).trim();
 }
 
-function selectModel(context: ReviewerContext, config: AgentReviewConfig): Model<Api> | undefined {
-	if (config.reviewer.provider === 'current' && config.reviewer.model === 'current') {
+export function buildCandidateSpecs(context: ReviewerContext, config: AgentReviewConfig): ModelSpec[] {
+	const specs: ModelSpec[] = [];
+	const seen = new Set<string>();
+	const pushUnique = (spec: ModelSpec) => {
+		const key = `${spec.provider}/${spec.model}`;
+		if (!seen.has(key)) {
+			seen.add(key);
+			specs.push(spec);
+		}
+	};
+
+	const sessionProvider = context.model?.provider;
+	const mapped = sessionProvider === undefined ? undefined : config.reviewer.byProvider[sessionProvider];
+	if (mapped !== undefined) {
+		const parsed = parseModelSpec(mapped);
+		if (parsed.ok) {
+			pushUnique(parsed.value);
+		}
+	}
+
+	pushUnique({provider: config.reviewer.provider, model: config.reviewer.model});
+
+	for (const fallback of config.reviewer.fallbacks) {
+		const parsed = parseModelSpec(fallback);
+		if (parsed.ok) {
+			pushUnique(parsed.value);
+		}
+	}
+
+	return specs;
+}
+
+function selectModel(context: ReviewerContext, spec: ModelSpec): Model<Api> | undefined {
+	if (spec.provider === 'current' && spec.model === 'current') {
 		return context.model;
 	}
 
-	return context.modelRegistry.find(config.reviewer.provider, config.reviewer.model);
+	return context.modelRegistry.find(spec.provider, spec.model);
 }
 
 function hasUsableHeaders(headers: Record<string, string> | undefined): boolean {
 	return headers !== undefined && Object.keys(headers).length > 0;
 }
 
-export async function resolveReviewerModel(context: ReviewerContext, config: AgentReviewConfig): Promise<ResolveResult> {
-	const model = selectModel(context, config);
+export async function resolveModelSpec(context: ReviewerContext, spec: ModelSpec): Promise<ResolveResult> {
+	const model = selectModel(context, spec);
 	if (model === undefined) {
-		return {ok: false, error: `Reviewer model ${config.reviewer.provider}/${config.reviewer.model} is unavailable.`};
+		return {ok: false, error: `Reviewer model ${spec.provider}/${spec.model} is unavailable.`};
 	}
 
 	const auth = await context.modelRegistry.getApiKeyAndHeaders(model);
@@ -92,17 +135,33 @@ export async function resolveReviewerModel(context: ReviewerContext, config: Age
 
 	const hasApiKey = isNonEmptyString(auth.apiKey);
 	if (!hasApiKey && !hasUsableHeaders(auth.headers)) {
-		return {ok: false, error: 'Reviewer API key is missing.'};
+		return {ok: false, error: `Reviewer API key is missing for ${model.provider}/${model.id}.`};
 	}
 
 	return {
 		ok: true,
 		value: {
 			model,
-			...((hasApiKey) && {apiKey: auth.apiKey}),
+			...(hasApiKey && {apiKey: auth.apiKey}),
 			...((auth.headers !== undefined) && {headers: auth.headers}),
 		},
 	};
+}
+
+export async function resolveReviewerModel(context: ReviewerContext, config: AgentReviewConfig): Promise<ResolveResult> {
+	const specs = buildCandidateSpecs(context, config);
+	const errors: string[] = [];
+	for (const spec of specs) {
+		// eslint-disable-next-line no-await-in-loop
+		const result = await resolveModelSpec(context, spec);
+		if (result.ok) {
+			return result;
+		}
+
+		errors.push(result.error);
+	}
+
+	return {ok: false, error: errors.join(' | ') || 'No reviewer model available.'};
 }
 
 export function createTimeoutSignal(parentSignal: AbortSignal | undefined, timeoutMs: number): TimeoutHandle {
@@ -137,8 +196,6 @@ export function createTimeoutSignal(parentSignal: AbortSignal | undefined, timeo
 		},
 	};
 }
-
-type CompleteResponse = Awaited<ReturnType<typeof complete>>;
 
 function parseAbortedResponse<T>(cost: number, timeout: TimeoutHandle): ModelCallResult<T> {
 	if (timeout.isParentAborted() && !timeout.isTimedOut()) {
@@ -187,26 +244,42 @@ function parseResponse<T>(response: CompleteResponse, call: ModelCall<T>, cost: 
 	return parseToolOrText(response, call, cost);
 }
 
+function buildCallOptions(
+	resolved: ResolvedReviewerModel,
+	signal: AbortSignal,
+	toolChoice: string | undefined,
+	disableThinking: boolean | undefined,
+): ProviderStreamOptions {
+	const thinkingOpts = disableThinking === false ? {} : disableThinkingOptions(resolved.model);
+	return {
+		...((resolved.apiKey !== undefined) && {apiKey: resolved.apiKey}),
+		...((resolved.headers !== undefined) && {headers: resolved.headers}),
+		maxTokens: 4096,
+		signal,
+		cacheRetention: 'short',
+		sessionId: reviewerSessionId,
+		...thinkingOpts,
+		...((toolChoice !== undefined) && {toolChoice}),
+	};
+}
+
 export async function callResolvedModel<T>(
 	resolved: ResolvedReviewerModel,
 	parentSignal: AbortSignal | undefined,
 	timeoutMs: number,
 	call: ModelCall<T>,
+	options?: {disableThinking?: boolean; completeFn?: RegistryComplete},
 ): Promise<ModelCallResult<T>> {
 	const timeout = createTimeoutSignal(parentSignal, timeoutMs);
 	const toolChoice = forcedToolChoice(resolved.model);
+	const completeFn = options?.completeFn ?? compatComplete;
 
 	try {
-		const response = await complete(
+		const callOptions = buildCallOptions(resolved, timeout.signal, toolChoice, options?.disableThinking);
+		const response = await completeFn(
 			resolved.model,
 			{systemPrompt: call.systemPrompt, messages: call.messages, tools: [call.tool]},
-			{
-				...((resolved.apiKey !== undefined) && {apiKey: resolved.apiKey}),
-				...((resolved.headers !== undefined) && {headers: resolved.headers}),
-				maxTokens: 4096,
-				signal: timeout.signal,
-				...((toolChoice !== undefined) && {toolChoice}),
-			},
+			callOptions,
 		);
 		return parseResponse(response, call, reviewCost(response), timeout);
 	} catch (error: unknown) {
@@ -226,11 +299,45 @@ export async function callResolvedModel<T>(
 	}
 }
 
-export async function callReviewModel<T>(context: ReviewerContext, config: AgentReviewConfig, call: ModelCall<T>): Promise<ModelCallResult<T>> {
-	const resolved = await resolveReviewerModel(context, config);
-	if (!resolved.ok) {
-		return {ok: false, error: resolved.error, cost: 0};
+export async function callReviewModel<T>(
+	context: ReviewerContext,
+	config: AgentReviewConfig,
+	call: ModelCall<T>,
+	specsOverride?: ModelSpec[],
+): Promise<ModelCallResult<T>> {
+	const specs = specsOverride ?? buildCandidateSpecs(context, config);
+	const completeFn = typeof context.modelRegistry.complete === 'function'
+		? context.modelRegistry.complete.bind(context.modelRegistry)
+		: undefined;
+	const errors: string[] = [];
+	let totalCost = 0;
+
+	for (const spec of specs) {
+		// eslint-disable-next-line no-await-in-loop
+		const resolved = await resolveModelSpec(context, spec);
+		if (!resolved.ok) {
+			errors.push(resolved.error);
+			continue;
+		}
+
+		// eslint-disable-next-line no-await-in-loop
+		const result = await callResolvedModel(resolved.value, context.signal, config.review.timeoutMs, call, {
+			disableThinking: config.reviewer.disableThinking,
+			completeFn,
+		});
+		totalCost += result.cost;
+		if (result.ok) {
+			return {ok: true, value: result.value, cost: totalCost};
+		}
+
+		if (result.aborted === true) {
+			return {
+				ok: false, error: result.error, cost: totalCost, aborted: true,
+			};
+		}
+
+		errors.push(result.error);
 	}
 
-	return callResolvedModel(resolved.value, context.signal, config.review.timeoutMs, call);
+	return {ok: false, error: errors.join(' | ') || 'No reviewer model available.', cost: totalCost};
 }

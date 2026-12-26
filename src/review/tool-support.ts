@@ -36,3 +36,15 @@ export function forcedToolChoice(model: {api?: string}): string | undefined {
 
 	return undefined;
 }
+
+export function disableThinkingOptions(model: {api?: string}): Record<string, unknown> {
+	if (model.api === 'anthropic-messages') {
+		return {thinkingEnabled: false};
+	}
+
+	if (model.api === 'google-generative-ai' || model.api === 'google-vertex') {
+		return {thinking: {enabled: false}};
+	}
+
+	return {};
+}

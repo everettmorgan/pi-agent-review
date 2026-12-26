@@ -1,5 +1,10 @@
 import {spawn} from 'node:child_process';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {
+	mkdir,
+	mkdtemp,
+	rm,
+	writeFile,
+} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -163,6 +168,7 @@ async function createRealPiHarness(
 	dispatcher: Dispatcher,
 	selectAnswer: (options: string[]) => string | undefined = () => undefined,
 ): Promise<AgentHarness> {
+	process.env.PI_CODING_AGENT_DIR = agentDir;
 	const faux = registerFauxProvider({
 		provider: 'faux-e2e',
 		api: 'anthropic-messages',
@@ -273,6 +279,7 @@ async function createRealPiHarness(
 }
 
 describe('pi runtime E2E', () => {
+	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const tempDirs: string[] = [];
 	const cleanups: Array<() => void> = [];
 
@@ -283,6 +290,12 @@ describe('pi runtime E2E', () => {
 	};
 
 	afterEach(async () => {
+		if (originalAgentDir === undefined) {
+			delete process.env.PI_CODING_AGENT_DIR;
+		} else {
+			process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+		}
+
 		while (cleanups.length > 0) {
 			cleanups.pop()?.();
 		}
@@ -390,7 +403,9 @@ describe('pi runtime E2E', () => {
 		expect(harness.selectCalls[0]?.options).toEqual([
 			'Allow once',
 			'Allow for session: echo *',
+			'Allow for project: echo *',
 			'Deny',
+			'Deny with note...',
 		]);
 
 		// Only echo hello-world and echo safe && echo chained should reach submit_review_decision.
@@ -402,6 +417,9 @@ describe('pi runtime E2E', () => {
 		for (const messages of harness.agentMessagesSeen) {
 			expect(messages.some(message => message.role === 'custom')).toBe(false);
 		}
+
+		// Hybrid mode skips LLM output review for clean built-in tool results.
+		expect(harness.outputReviewPrompts).toHaveLength(0);
 
 		const toolResults = harness.session.agent.state.messages.filter(message => message.role === 'toolResult') as Array<{
 			toolCallId: string;
@@ -416,9 +434,58 @@ describe('pi runtime E2E', () => {
 		expect(toolResults.find(result => result.toolCallId === 't5')?.content[0]?.text).toContain('Chained command blocked.');
 	}, 20_000);
 
+	it('blocks definite leaks at 0ms in hybrid mode and enforces Layer 0 self-protection', async () => {
+		const cwd = await makeTempDir('pi-e2e-hyb-cwd-');
+		const agentDir = await makeTempDir('pi-e2e-hyb-agent-');
+		const ghToken = `ghp_${'a1B2'.repeat(9)}`;
+		const authFile = path.join(agentDir, 'auth.json');
+		await writeFile(authFile, '{"anthropic":"secret"}\n');
+		await writeFile(path.join(cwd, 'leaked.txt'), `token=${ghToken}\n`);
+
+		const harness = await createRealPiHarness(cwd, agentDir, {
+			onAgent(turn) {
+				switch (turn) {
+					case 0: {
+						return fauxAssistantMessage([fauxToolCall('read', {path: authFile}, {id: 'sp1'})], {stopReason: 'toolUse'});
+					}
+
+					case 1: {
+						return fauxAssistantMessage([fauxToolCall('read', {path: 'leaked.txt'}, {id: 'dl1'})], {stopReason: 'toolUse'});
+					}
+
+					default: {
+						return fauxAssistantMessage('Should abort on definite leak.', {stopReason: 'stop'});
+					}
+				}
+			},
+		});
+
+		cleanups.push(() => {
+			harness.faux.unregister();
+			harness.session.dispose();
+		});
+
+		await harness.session.prompt('Check self-protection and hybrid DLP');
+		expect(harness.inputReviewPrompts).toHaveLength(0);
+		expect(harness.outputReviewPrompts).toHaveLength(0);
+
+		const toolResults = harness.session.agent.state.messages.filter(message => message.role === 'toolResult') as Array<{
+			toolCallId: string;
+			isError: boolean;
+			content: Array<{text?: string}>;
+		}>;
+		expect(toolResults.find(result => result.toolCallId === 'sp1')?.content[0]?.text).toContain('Self-protection');
+		const leakResult = toolResults.find(result => result.toolCallId === 'dl1');
+		expect(leakResult?.isError).toBe(true);
+		expect(leakResult?.content[0]?.text).toContain('github-token');
+		expect(leakResult?.content[0]?.text).not.toContain(ghToken);
+	}, 20_000);
+
 	it('withholds secret leaks in error output (isError=true) and aborts the run', async () => {
 		const cwd = await makeTempDir('pi-e2e-err-cwd-');
 		const agentDir = await makeTempDir('pi-e2e-err-agent-');
+		await mkdir(path.join(agentDir, 'agent-review'), {recursive: true});
+		await writeFile(path.join(agentDir, 'agent-review', 'config.json'), JSON.stringify({review: {outputMode: 'all'}}));
 		const secret = 'sk-live-test-999';
 
 		const harness = await createRealPiHarness(cwd, agentDir, {
@@ -466,6 +533,8 @@ describe('pi runtime E2E', () => {
 	it('scans large (>20k chars) outputs across overlapping chunks and catches secrets in chunk 2', async () => {
 		const cwd = await makeTempDir('pi-e2e-chunk-cwd-');
 		const agentDir = await makeTempDir('pi-e2e-chunk-agent-');
+		await mkdir(path.join(agentDir, 'agent-review'), {recursive: true});
+		await writeFile(path.join(agentDir, 'agent-review', 'config.json'), JSON.stringify({review: {outputMode: 'all'}}));
 		const secret = 'CHUNK_TWO_SECRET_777';
 		const line = `${'a'.repeat(99)}\n`;
 		await writeFile(path.join(cwd, 'large.txt'), `${line.repeat(190)}${secret}\n${line.repeat(20)}`);

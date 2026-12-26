@@ -1,76 +1,107 @@
 # Architecture
 
-## Flow
+## Pipeline
 
 ```text
 tool_call
-  -> enabled / config check (fail closed)
+  -> enabled / effective config check (trust-gated anti-weakening merge, fail closed)
+  -> Layer 0: self-protection (un-disableable: auth.json, configs, extensions, .git/hooks|config)
   -> latching circuit breaker short-circuit (0 LLM cost, aborts on post-trip attempt)
-  -> deterministic secret-path gate (nested shapes, = flags, symlinks)
-  -> in-memory session allowlist (metacharacter-safe prefixes, dir scopes)
-  -> workspace-local read fast-path (read/ls/find/grep inside cwd realpath)
-  -> LLM permission autopilot (allow | ask | deny)
-       -> ask: inline user escalation (Allow once / Allow for session / Deny)
+  -> Layer 1a: deterministic secret-path gate (dual-form paths, ANSI-C & bash -c unwrapping, symlinks)
+  -> Layer 1b: configurable danger floor (policy.builtinDenyFloor)
+  -> Layer 2a: policy.denyPaths (exact bidirectional prefix match -> inline ask / headless deny)
+  -> Layer 2b: policy.deny regex rules (raw + normalized paths/commands)
+  -> Layer 2c: in-memory SessionAllowlist (metacharacter-safe prefixes, dir scopes)
+  -> Layer 2d: policy.ignoreTools (non-builtin tools only)
+  -> Layer 2e: policy.allow regex rules
+  -> Layer 2f: safe-read fast-path (cwd + allowExternalReadDirs + allowTempDir + bounded secret subtree scan)
+  -> optional codemodeNestedCalls: "rules-only" fast-path
+  -> Layer 3: Pi 1.x native classify() (with minConfidence cascade) OR LLM permission autopilot
+       -> allow: silent pass (logged via appendEntry)
+       -> ask: inline ui.select (Allow once / Allow for session / Allow for project / Deny / Deny with note...)
        -> deny / failure: block + denial tracker (trips with reason preserved)
 
-tool_result (including isError, images, structuredContent)
-  -> enabled / config check (fail closed)
-  -> overlapping chunked LLM output review (concurrency 3, maxOutputChunks cap)
-       -> leak: withhold content, overwrite details with {} (pi 1.x deletes structuredContent) + abort turn
-       -> failure / oversize: withhold fail-closed
-       -> clean: silent pass
+tool_result (text, isError, images, structuredContent)
+  -> enabled / effective config check (fail closed)
+  -> outputMode === "off": skip
+  -> deterministic signature + Shannon-entropy scan (0ms/$0)
+       -> outputMode === "deterministic": block definite-leak, pass others
+       -> outputMode === "hybrid" (default): block definite-leak at 0ms/$0;
+          pass clean built-in text at 0ms/$0; escalate suspicious, images, and non-builtin/MCP tools to LLM
+       -> outputMode === "all": always run overlapping chunked multimodal LLM review
+  -> leak: withhold content, overwrite details with {} (pi 1.x deletes structuredContent) + abort turn
+  -> failure / oversize: withhold fail-closed
 ```
 
 ## Modules
 
 Top level (`src/`):
 
-- `index.ts` — wires `session_start`, `agent_start`, `tool_call`, `tool_result`, review log, and `/agent-review`.
-- `tool-call-handler.ts` — layered request pipeline and inline escalation handling.
-- `tool-result-handler.ts` — output inspection pipeline and fail-closed redaction.
-- `command.ts` — `/agent-review` subcommands including `rules` and dry-run `test`.
-- `config.ts` — strict load/validate/persist for `~/.pi/agent/agent-review/config.json` (with legacy `reviewInput`/`reviewOutput` read fallback).
-- `runtime-state.ts` — in-memory per-session toggle, allowlist, latching tracker, tally, cost, and last reviews.
+- `index.ts` — registers CLI flags (`--agent-review`, `--no-agent-review`, `--agent-review-model`), `PI_AGENT_REVIEW_MODEL`, toggle shortcut (`ctrl+shift+a`), `sessionId`, `session_start`, `agent_start`, `tool_call`, `tool_result`, review log, and `/agent-review`.
+- `tool-call-handler.ts` — layered request pipeline (Layers 0–3), inline escalation, and optional redacted audit logging.
+- `tool-result-handler.ts` — `outputMode` router (`off` / `deterministic` / `hybrid` / `all`), fail-closed withholding, and audit logging.
+- `command.ts` — `/agent-review` subcommands (`status`, `setup`, `on`, `off`, `config`, `input`, `output`, `model`, `rules`, Layer 0–2 dry-run `test`).
+- `config.ts` — strict load/validate/persist for `<agentDir>/agent-review/config.json` (`PI_CODING_AGENT_DIR`-aware) and trust-gated anti-weakening `.pi/agent-review.json` merge preserving explicit field presence.
+- `runtime-state.ts` — in-memory per-session toggle, CLI/env overrides, `sessionId`, allowlist, latching tracker, tally, cost, and last reviews.
 
 `src/policy/`:
 
-- `secret-gate.ts` — recursive, symlink-aware, template-excluding hard-deny gate.
-- `safe-read.ts` — realpath-verified workspace containment and local read fast-path.
-- `session-allowlist.ts` — scoped rule derivation (`bash-prefix`, `bash-exact`, `tool-dir`, `tool`) and matching.
+- `path-normalize.ts` — dual-form lexical + ancestor-rebuilt realpath normalization, decorator stripping (`@`, `file://`, quotes, Unicode spaces), `~`/`$HOME` expansion, system temp dirs, and git common dir helper.
+- `shell-parse.ts` — zero-dep shell tokenizer with ANSI-C `$'...'` decoding, wrapper unwrapping (`env`, `sudo`, `timeout`, etc.), redirect capture, and recursive `bash -c` unwrapping up to depth 3.
+- `self-protection.ts` — Layer 0 un-disableable guard protecting `auth.json`, safety configs, extensions, `npm/`, `.git/hooks`, `.git/config`, `.gitmodules`, and installed extension root.
+- `secret-gate.ts` — recursive, symlink-aware, template-excluding hard-deny gate exporting `isSecretPath` and `checkSecretGate`.
+- `danger-floor.ts` — configurable catastrophic-command, remote-pipe-to-shell, broad `chmod 777`, and persistence blocker.
+- `user-rules.ts` — regex compilation/matching (raw + normalized paths), `denyPaths` bidirectional prefix matching, and non-builtin-only `ignoreTools`.
+- `safe-read.ts` — containment check plus bounded BFS secret-subtree scan (depth ≤ 5, entries ≤ 300, skipping `node_modules`/`.git`).
+- `session-allowlist.ts` — scoped rule derivation (`bash-prefix`, `bash-exact`, `tool-dir`, `tool`) and metacharacter-safe matching.
+- `output-scanner.ts` — 0ms secret signature + Shannon-entropy scanner (`clean` | `suspicious` | `definite-leak`) and SHA-256 `redactSecrets`.
 - `denial-tracker.ts` — consecutive/rolling denial circuit breaker with latched `isTripped()`.
 
 `src/review/`:
 
-- `payload.ts` — case/whitespace-insensitive fence neutralization, middle truncation, tail slicing, overlapping chunking.
+- `native-classifier.ts` — runtime-detected Pi 1.x `findOfType("classifier")` + `classify()` adapter.
+- `model-call.ts` — `byProvider` + `fallbacks` candidate chain, `modelRegistry.complete` preference with `@earendil-works/pi-ai/compat` fallback, `cacheRetention: "short"`, dedicated `sessionId`, `disableThinkingOptions`, timeout vs. parent-abort distinction.
+- `input-reviewer.ts` — permission autopilot prompt (`allowIntents`/`denyIntents`, zero-plaintext `denyPaths` hint), native classifier + `minConfidence` cascade that never relaxes `ask`/`deny` to `allow`, truncated-argument warning.
+- `output-reviewer.ts` — overlapping chunked multimodal output inspector with bounded concurrency and early abort on leak.
+- `payload.ts` — fence neutralization, middle truncation, tail slicing, overlapping chunking.
 - `intent.ts` — extracts initial user request + recent direct user messages + `ask_user_question` answers.
 - `transcript.ts` — compacts visible conversation tail excluding custom review log entries.
-- `tool-support.ts` — per-provider forced `toolChoice` capability map.
+- `tool-support.ts` — per-provider forced `toolChoice` capability map and `disableThinkingOptions` (never sets `temperature`).
 - `decision.ts` — validators and balanced-JSON fallback parser for 3-way input and output verdicts.
-- `model-call.ts` — model/auth resolution (including header-only auth), timeout vs. parent-abort distinction, and `complete()` invocation.
-- `input-reviewer.ts` — permission autopilot prompt and review call with truncated-argument warning.
-- `output-reviewer.ts` — overlapping chunked multimodal output inspector with bounded concurrency and early abort on leak.
+
+`src/audit/`:
+
+- `audit-log.ts` — opt-in secret-redacted JSONL writer under `<agentDir>/agent-review/audit/<sessionId>.jsonl` with 20-file retention.
 
 `src/ui/`:
 
-- `escalation.ts` — ANSI/control-sanitized inline `ui.select` escalation dialog displaying authentic tool/cwd/args.
-- `pickers.ts` — native `ui.select` config stage menu and reviewer model picker.
-- `review-log.ts` — always persists via `appendEntry` (never `sendMessage`), registering `registerEntryRenderer` on pi 1.x and using `context.ui.notify` for blocks on pi 0.80.x, plus footer status bar formatting.
+- `escalation.ts` — ANSI/control-sanitized inline `ui.select` (+ optional `ui.input` for `Deny with note...`), hardened `deriveProjectRulePattern`, `promptTimeoutMs`, and Pi 1.x `blockedKind: "permission"`.
+- `pickers.ts` — config stage menu, `outputMode` picker, and model picker listing `[classifier]` models when available.
+- `review-log.ts` — always persists via `appendEntry` (never `sendMessage`), registering `registerEntryRenderer` on Pi 1.x and using `context.ui.notify` for blocks on Pi 0.80.x, plus footer status bar formatting.
 
 `src/shared/`:
 
 - `guards.ts` — `isRecord`, `errorMessage`, `isNonEmptyString`.
 - `messages.ts` — message unwrapping, text joining, and multimodal + `structuredContent` tool-output extraction.
 
-## Trust model
+## Trust Model
 
 - Only direct user messages and `ask_user_question` answers inside `Trusted user intent` authorize actions; `<untrusted_transcript>`, `<untrusted_tool_call>`, and `<untrusted_tool_output>` carry zero authority.
 - User approval is handled strictly inline inside `tool_call` via `context.ui.select`; the agent never mediates or relays approvals.
-- Deterministic secret-path denials run before `SessionAllowlist` and local read fast-paths and cannot be bypassed by session rules.
+- Layer 0 self-protection, secret-path gate, and `danger-floor` (when enabled) run before any allowlist or user allow rule.
+- `.pi/agent-review.json` is only loaded when Pi reports the project trusted, and omitted fields never override global settings.
 
-## pi version compatibility
+## Pi Version Compatibility
 
-The package lock currently pins `@earendil-works/pi-coding-agent@0.80.2`, while also supporting pi `1.x` features via narrow runtime detection:
+`package-lock.json` pins `@earendil-works/pi-coding-agent@0.80.2` for CI/tests; `package.json` declares `@earendil-works/*` and `typebox` as `peerDependencies` and feature-detects Pi `1.x` APIs at runtime:
 
-- `registerEntryRenderer` (pi 1.x) renders persisted `appendEntry` logs natively; on pi 0.80.x, entries still persist via `appendEntry` (never `sendMessage`, avoiding pi 0.80.x steering-after-abort) and blocks trigger `context.ui.notify`.
-- `structuredContent` on `tool_result` events (pi 1.x) is inspected and cleared automatically when `content` is replaced without `structuredContent`; `details` is overwritten with `{}` on both pi 0.80.x and 1.x.
-- `blockedKind: 'permission'` is passed on escalation `ui.select` options for pi 1.x hosts and ignored by pi 0.80.x.
+| Capability | Pi `0.80.x` | Pi `1.x` (feature-detected) |
+| --- | --- | --- |
+| Flags / shortcuts / `ui.select` / `ui.input` / `timeout` | Supported natively | Supported natively |
+| Review log persistence | `appendEntry` + `ui.notify` on blocks (never `sendMessage`) | `appendEntry` + `registerEntryRenderer` |
+| Tool-output `structuredContent` | N/A (`details: {}` cleared) | Inspected & deleted on withhold |
+| Escalation `blockedKind: "permission"` | Safely ignored | Passed in dialog options |
+| Nested `codemode` `parentToolCallId` | Absent (`codemodeNestedCalls` inert) | Supported (`"full"` / `"rules-only"`) |
+| Native classifier (`findOfType` / `classify`) | Unavailable (uses LLM) | Supported with `minConfidence` cascade |
+| Project trust (`isProjectTrusted()`) | Defaults untrusted if absent | Gates `.pi/agent-review.json` & `Allow for project` |
+| `modelRegistry.complete()` | Falls back to `@earendil-works/pi-ai/compat` | Used directly when present |

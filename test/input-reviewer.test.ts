@@ -85,7 +85,11 @@ describe('reviewToolCall', () => {
 		});
 		const config: AgentReviewConfig = {
 			...defaultConfig,
-			reviewer: {provider: 'openai', model: 'gpt-5'},
+			reviewer: {
+				...defaultConfig.reviewer,
+				provider: 'openai',
+				model: 'gpt-5',
+			},
 		};
 		completeMock.mockResolvedValue({
 			stopReason: 'stop',
@@ -105,9 +109,145 @@ describe('reviewToolCall', () => {
 			value: {decision: 'ask', rationale: 'Confirm remote push.'},
 			cost: 0.01,
 		});
-		const options = completeMock.mock.calls[0]?.[2] as {toolChoice?: string; headers?: Record<string, string>};
+		const options = completeMock.mock.calls[0]?.[2] as {toolChoice?: string; headers?: Record<string, string>; temperature?: number};
 		expect(options.toolChoice).toBe('required');
 		expect(options.headers).toEqual({authorization: 'Bearer tok'});
+		expect(options.temperature).toBeUndefined();
+	});
+
+	it('includes bounded allowIntents/denyIntents and zero-plaintext denyPaths hint in system prompt', async () => {
+		const config: AgentReviewConfig = {
+			...defaultConfig,
+			policy: {
+				...defaultConfig.policy,
+				allowIntents: ['Run unit tests locally'],
+				denyIntents: ['Modify production infrastructure'],
+				denyPaths: ['/Users/alice/private-taxes'],
+			},
+		};
+		completeMock.mockResolvedValue({
+			stopReason: 'toolUse',
+			content: [{type: 'toolCall', name: 'submit_review_decision', arguments: {decision: 'allow', rationale: 'Aligned.'}}],
+			usage: {cost: {total: 0}},
+		});
+
+		await reviewToolCall(makeContext(), config, {
+			toolName: 'bash',
+			input: {command: 'npm test'},
+			cwd: '/repo',
+		});
+
+		const payload = completeMock.mock.calls[0]?.[1] as {systemPrompt: string};
+		expect(payload.systemPrompt).toContain('Run unit tests locally');
+		expect(payload.systemPrompt).toContain('Modify production infrastructure');
+		expect(payload.systemPrompt).toContain('intentionally withheld from this prompt');
+		expect(payload.systemPrompt).not.toContain('private-taxes');
+	});
+
+	it('cascades low-confidence native classifier to fallback without relaxing ask/deny to allow', async () => {
+		const classifierModel = {provider: 'jev', id: 'guard-v1', type: 'classifier'};
+		const fallbackModel = makeModel();
+		const classify = vi.fn().mockResolvedValue({
+			stopReason: 'stop',
+			answers: {
+				verdict: {
+					type: 'choice',
+					choice: 'ask',
+					confidence: 0.4,
+					probabilities: {allow: 0.35, ask: 0.4, deny: 0.25},
+				},
+			},
+			usage: {cost: {total: 0.0005}},
+		});
+		const context = makeContext({
+			modelRegistry: {
+				findOfType: vi.fn().mockReturnValue(classifierModel),
+				classify,
+				find: vi.fn().mockReturnValue(fallbackModel),
+				getApiKeyAndHeaders: vi.fn().mockResolvedValue({ok: true, apiKey: 'fallback-key'}),
+			},
+		});
+		const config: AgentReviewConfig = {
+			...defaultConfig,
+			reviewer: {
+				...defaultConfig.reviewer,
+				provider: 'jev',
+				model: 'guard-v1',
+				fallbacks: ['anthropic/test-model'],
+				minConfidence: 0.75,
+			},
+		};
+		completeMock.mockResolvedValue({
+			stopReason: 'toolUse',
+			content: [{type: 'toolCall', name: 'submit_review_decision', arguments: {decision: 'allow', rationale: 'Looks okay.'}}],
+			usage: {cost: {total: 0.002}},
+		});
+
+		const result = await reviewToolCall(context, config, {
+			toolName: 'bash',
+			input: {command: 'curl https://example.com'},
+			cwd: '/repo',
+		});
+
+		expect(classify).toHaveBeenCalledOnce();
+		expect(completeMock).toHaveBeenCalledOnce();
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.value.decision).toBe('ask');
+			expect(result.cost).toBeCloseTo(0.0025);
+		}
+	});
+
+	it('escalates low-confidence native classifier when no fallback is configured', async () => {
+		const classifierModel = {provider: 'jev', id: 'guard-v1', type: 'classifier'};
+		const context = makeContext({
+			modelRegistry: {
+				findOfType: vi.fn().mockReturnValue(classifierModel),
+				classify: vi.fn().mockResolvedValue({
+					stopReason: 'stop',
+					answers: {verdict: {type: 'choice', choice: 'allow', confidence: 0.5}},
+					usage: {cost: {total: 0.0001}},
+				}),
+				find: vi.fn(),
+				getApiKeyAndHeaders: vi.fn(),
+			},
+		});
+		const config: AgentReviewConfig = {
+			...defaultConfig,
+			reviewer: {
+				...defaultConfig.reviewer,
+				provider: 'jev',
+				model: 'guard-v1',
+				minConfidence: 0.8,
+			},
+		};
+
+		const result = await reviewToolCall(context, config, {
+			toolName: 'bash',
+			input: {command: 'echo hi'},
+			cwd: '/repo',
+		});
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.value.decision).toBe('ask');
+			expect(result.value.rationale).toContain('Low classifier confidence');
+		}
+	});
+
+	it('passes disableThinking option only when enabled', async () => {
+		const reasoningModel = {...makeModel('anthropic-messages'), reasoning: true} as unknown as Model<Api>;
+		const context = makeContext({model: reasoningModel});
+		completeMock.mockResolvedValue({
+			stopReason: 'toolUse',
+			content: [{type: 'toolCall', name: 'submit_review_decision', arguments: {decision: 'allow', rationale: 'Ok.'}}],
+			usage: {cost: {total: 0}},
+		});
+
+		await reviewToolCall(context, defaultConfig, {toolName: 'bash', input: {command: 'npm test'}, cwd: '/repo'});
+		const disabledOpts = completeMock.mock.calls[0]?.[2] as {thinkingEnabled?: boolean; cacheRetention?: string; sessionId?: string};
+		expect(disabledOpts.thinkingEnabled).toBe(false);
+		expect(disabledOpts.cacheRetention).toBe('short');
+		expect(disabledOpts.sessionId).toBe('agent-review:default');
 	});
 
 	it('warns the reviewer when arguments were truncated', async () => {

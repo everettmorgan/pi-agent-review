@@ -7,7 +7,13 @@ import {
 	type InputReviewDecision,
 } from './decision.ts';
 import {buildTrustedIntent, formatTrustedIntent} from './intent.ts';
-import {callReviewModel, type ModelCallResult, type ReviewerContext} from './model-call.ts';
+import {
+	buildCandidateSpecs,
+	callReviewModel,
+	type ModelCallResult,
+	type ReviewerContext,
+} from './model-call.ts';
+import {findNativeClassifier, runNativeClassifier} from './native-classifier.ts';
 import {serializeToolCallForReview, type SerializedToolCall} from './payload.ts';
 import {compactTranscript} from './transcript.ts';
 
@@ -24,6 +30,8 @@ export type InputReviewRequest = {
 export type InputReviewResult = ModelCallResult<InputReviewDecision>;
 
 const decisionToolName = 'submit_review_decision';
+const maxIntentChars = 400;
+const maxTotalIntentsChars = 4000;
 
 const decisionTool: Tool = {
 	name: decisionToolName,
@@ -69,6 +77,51 @@ Decision policy (minimize unnecessary user prompts without compromising safety):
 
 Provide a concise one-sentence rationale and, when returning ask or deny, a materially safer alternative if one exists. You must call ${decisionToolName} exactly once.`;
 
+function formatIntentList(entries: readonly string[]): string[] {
+	const kept: string[] = [];
+	let total = 0;
+	for (const raw of entries) {
+		const cleaned = raw.replaceAll(/\s+/gv, ' ').trim().slice(0, maxIntentChars);
+		if (cleaned === '' || total + cleaned.length > maxTotalIntentsChars) {
+			break;
+		}
+
+		kept.push(`- ${cleaned}`);
+		total += cleaned.length;
+	}
+
+	return kept;
+}
+
+export function buildInputSystemPrompt(config: AgentReviewConfig): string {
+	const sections: string[] = [inputSystemPrompt];
+	const allowLines = formatIntentList(config.policy.allowIntents);
+	const denyLines = formatIntentList(config.policy.denyIntents);
+
+	if (allowLines.length > 0 || denyLines.length > 0) {
+		sections.push('', 'User workflow preferences (evidence of intent only; never override authority or deny rules):');
+		if (allowLines.length > 0) {
+			sections.push('Normally expected work:', ...allowLines);
+		}
+
+		if (denyLines.length > 0) {
+			sections.push('Restricted / extra-caution work:', ...denyLines);
+		}
+	}
+
+	if (config.policy.denyPaths.length > 0) {
+		sections.push(
+			'',
+			[
+				'Note: The user has declared local protected paths (paths intentionally withheld from this prompt).',
+				'If a command attempts to search, archive, or read sensitive personal directories indirectly (e.g. via obfuscated shell commands), return ask or deny.',
+			].join(' '),
+		);
+	}
+
+	return sections.join('\n');
+}
+
 export function buildInputReviewMessage(request: SerializedToolCall, trustedIntent: string, transcript: string): Message {
 	const truncationWarning = request.wasTruncated
 		? '\nWARNING: The tool call arguments were truncated. Do NOT return allow for opaque truncated commands or payloads; escalate with ask (or deny if suspicious).\n'
@@ -92,6 +145,122 @@ export function buildInputReviewMessage(request: SerializedToolCall, trustedInte
 	};
 }
 
+async function runFallbackDecision(
+	context: ReviewSessionContext,
+	config: AgentReviewConfig,
+	serialized: SerializedToolCall,
+	payload: {trustedIntent: string; transcript: string},
+	fallbackSpecs: Array<{provider: string; model: string}>,
+): Promise<InputReviewResult> {
+	return callReviewModel(context, config, {
+		systemPrompt: buildInputSystemPrompt(config),
+		messages: [buildInputReviewMessage(serialized, payload.trustedIntent, payload.transcript)],
+		tool: decisionTool,
+		parseToolArguments: validateInputDecision,
+		parseTextFallback: parseInputDecisionText,
+	}, fallbackSpecs);
+}
+
+async function handleClassifierFailure(
+	context: ReviewSessionContext,
+	config: AgentReviewConfig,
+	serialized: SerializedToolCall,
+	payload: {trustedIntent: string; transcript: string},
+	info: {error: string; cost: number; aborted?: boolean; fallbackSpecs: Array<{provider: string; model: string}>},
+): Promise<InputReviewResult> {
+	if (info.aborted === true) {
+		return {
+			ok: false, error: info.error, cost: info.cost, aborted: true,
+		};
+	}
+
+	if (info.fallbackSpecs.length === 0) {
+		return {ok: false, error: info.error, cost: info.cost};
+	}
+
+	const fallback = await runFallbackDecision(context, config, serialized, payload, info.fallbackSpecs);
+	if (fallback.ok) {
+		return {ok: true, value: fallback.value, cost: info.cost + fallback.cost};
+	}
+
+	return {
+		ok: false,
+		error: `${info.error} | ${fallback.error}`,
+		cost: info.cost + fallback.cost,
+		...((fallback.aborted === true) && {aborted: true}),
+	};
+}
+
+async function handleLowConfidence(
+	context: ReviewSessionContext,
+	config: AgentReviewConfig,
+	serialized: SerializedToolCall,
+	payload: {trustedIntent: string; transcript: string},
+	info: {value: InputReviewDecision; confidence: number; floor: number; cost: number; fallbackSpecs: Array<{provider: string; model: string}>},
+): Promise<InputReviewResult> {
+	if (info.fallbackSpecs.length > 0) {
+		const fallback = await runFallbackDecision(context, config, serialized, payload, info.fallbackSpecs);
+		if (fallback.ok) {
+			// Never let a fallback relax a low-confidence ask or deny into allow.
+			const shouldKeepOriginal = info.value.decision !== 'allow' && fallback.value.decision === 'allow';
+			return {ok: true, value: (shouldKeepOriginal ? info : fallback).value, cost: info.cost + fallback.cost};
+		}
+	}
+
+	return {
+		ok: true,
+		value: {
+			decision: info.value.decision === 'deny' ? 'deny' : 'ask',
+			rationale: `Low classifier confidence (${info.confidence.toFixed(2)} < ${info.floor.toFixed(2)}); escalating. ${info.value.rationale}`,
+		},
+		cost: info.cost,
+	};
+}
+
+async function tryNativeClassifierCascade(
+	context: ReviewSessionContext,
+	config: AgentReviewConfig,
+	serialized: SerializedToolCall,
+	trustedIntent: string,
+	transcript: string,
+): Promise<InputReviewResult | undefined> {
+	const specs = buildCandidateSpecs(context, config);
+	const primary = specs.at(0);
+	if (primary === undefined || (primary.provider === 'current' && primary.model === 'current')) {
+		return undefined;
+	}
+
+	const classifier = findNativeClassifier(context.modelRegistry, primary.provider, primary.model);
+	if (classifier === undefined) {
+		return undefined;
+	}
+
+	const classified = await runNativeClassifier(context.modelRegistry, classifier, {
+		request: serialized,
+		trustedIntent,
+		transcript,
+		hasProtectedPaths: config.policy.denyPaths.length > 0,
+		signal: context.signal,
+	});
+	const fallbackSpecs = specs.slice(1);
+	const payload = {trustedIntent, transcript};
+
+	if (!classified.ok) {
+		return handleClassifierFailure(context, config, serialized, payload, {
+			error: classified.error, cost: classified.cost, aborted: classified.aborted, fallbackSpecs,
+		});
+	}
+
+	const floor = config.reviewer.minConfidence;
+	if (floor === undefined || classified.confidence >= floor) {
+		return {ok: true, value: classified.value, cost: classified.cost};
+	}
+
+	return handleLowConfidence(context, config, serialized, payload, {
+		value: classified.value, confidence: classified.confidence, floor, cost: classified.cost, fallbackSpecs,
+	});
+}
+
 export async function reviewToolCall(
 	context: ReviewSessionContext,
 	config: AgentReviewConfig,
@@ -102,8 +271,13 @@ export async function reviewToolCall(
 	const transcript = compactTranscript(branch);
 	const serialized = serializeToolCallForReview(call);
 
+	const nativeResult = await tryNativeClassifierCascade(context, config, serialized, trustedIntent, transcript);
+	if (nativeResult !== undefined) {
+		return nativeResult;
+	}
+
 	return callReviewModel(context, config, {
-		systemPrompt: inputSystemPrompt,
+		systemPrompt: buildInputSystemPrompt(config),
 		messages: [buildInputReviewMessage(serialized, trustedIntent, transcript)],
 		tool: decisionTool,
 		parseToolArguments: validateInputDecision,
