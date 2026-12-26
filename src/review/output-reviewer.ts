@@ -88,6 +88,7 @@ type ChunkContext = {
 	chunks: string[];
 	images: ImageContent[];
 	supportsImages: boolean;
+	completeFn: ReviewerContext['modelRegistry']['complete'];
 };
 
 type BatchState = {
@@ -172,6 +173,9 @@ async function runWorker(chunkContext: ChunkContext, state: BatchState): Promise
 			tool: outputReviewTool,
 			parseToolArguments: validateOutputDecision,
 			parseTextFallback: parseOutputDecisionText,
+		}, {
+			disableThinking: chunkContext.config.reviewer.disableThinking,
+			completeFn: chunkContext.completeFn,
 		});
 
 		state.totalCost += result.cost;
@@ -308,6 +312,10 @@ export async function reviewToolOutput(
 		};
 	}
 
+	const completeFn = typeof context.modelRegistry.complete === 'function'
+		? context.modelRegistry.complete.bind(context.modelRegistry)
+		: undefined;
+
 	return runChunkBatch({
 		resolved: resolved.value,
 		config,
@@ -315,5 +323,6 @@ export async function reviewToolOutput(
 		chunks,
 		images: extracted.images,
 		supportsImages: modelSupportsImages(resolved.value),
+		completeFn,
 	}, context.signal);
 }

@@ -1,22 +1,53 @@
 import type {ExtensionCommandContext, RegisteredCommand} from '@earendil-works/pi-coding-agent';
+import {getAuditDir} from './audit/audit-log.ts';
 import {
-	configPath,
-	loadConfigFromPath,
+	getGlobalConfigPath,
+	loadEffectiveConfig,
+	resolveAgentDir,
 	setReviewerModel,
 	setReviewScope,
 	type AgentReviewConfig,
-	type ConfigResult,
+	type EffectiveConfigResult,
+	type OutputMode,
 } from './config.ts';
+import {checkDangerFloor} from './policy/danger-floor.ts';
+import {scanOutputDeterministic} from './policy/output-scanner.ts';
 import {isSafeLocalRead} from './policy/safe-read.ts';
 import {checkSecretGate} from './policy/secret-gate.ts';
+import {checkSelfProtection} from './policy/self-protection.ts';
+import {
+	checkDenyPaths,
+	compileRules,
+	isIgnoredTool,
+	matchesCompiledRules,
+} from './policy/user-rules.ts';
 import {reviewToolCall} from './review/input-reviewer.ts';
 import {formatCost} from './review/model-call.ts';
 import type {RuntimeState} from './runtime-state.ts';
 import {errorMessage} from './shared/guards.ts';
-import {openConfigMenu, openModelPicker} from './ui/pickers.ts';
+import {openConfigMenu, openModelPicker, openOutputModePicker} from './ui/pickers.ts';
 import {updateStatusBar} from './ui/review-log.ts';
 
-const usage = 'Usage: /agent-review status | on | off | config | input on|off | output on|off | model [current|provider/model] | rules [clear] | test <tool-name> <json-args>';
+const usage = [
+	'Usage: /agent-review status | setup | on | off | config | input on|off',
+	'| output hybrid|all|deterministic|off|on | model [current|provider/model]',
+	'| rules [clear] | test <tool-name> <json-args>',
+].join(' ');
+const validOutputArgs = new Set<string>(['hybrid', 'all', 'deterministic', 'off', 'on']);
+
+function isProjectTrustedSafe(context: ExtensionCommandContext): boolean {
+	const candidate = context as {isProjectTrusted?: () => boolean};
+	return typeof candidate.isProjectTrusted === 'function' && candidate.isProjectTrusted();
+}
+
+async function loadCurrentConfig(state: RuntimeState, context: ExtensionCommandContext): Promise<EffectiveConfigResult> {
+	return loadEffectiveConfig({
+		cwd: context.cwd,
+		isProjectTrusted: isProjectTrustedSafe(context),
+		globalPath: getGlobalConfigPath(),
+		modelOverride: state.modelOverride,
+	});
+}
 
 function handleToggle(state: RuntimeState, context: ExtensionCommandContext, isEnabled: boolean): void {
 	state.isReviewEnabled = isEnabled;
@@ -24,7 +55,7 @@ function handleToggle(state: RuntimeState, context: ExtensionCommandContext, isE
 	context.ui.notify(`Agent Review ${isEnabled ? 'enabled' : 'disabled'} for this session.`, 'info');
 }
 
-function handleRules(state: RuntimeState, context: ExtensionCommandContext, subargument: string): void {
+async function handleRules(state: RuntimeState, context: ExtensionCommandContext, subargument: string): Promise<void> {
 	if (subargument === 'clear') {
 		state.allowlist.clear();
 		context.ui.notify('Cleared all session allowlist rules.', 'info');
@@ -36,41 +67,59 @@ function handleRules(state: RuntimeState, context: ExtensionCommandContext, suba
 		return;
 	}
 
-	const rules = state.allowlist.list();
-	if (rules.length === 0) {
-		context.ui.notify('No active session allowlist rules.', 'info');
-		return;
+	const config = await loadCurrentConfig(state, context);
+	const sessionRules = state.allowlist.list();
+	const lines = [
+		`Session rules (${String(sessionRules.length)}):`,
+		...(sessionRules.length === 0 ? ['- (none)'] : sessionRules.map(rule => `- ${rule.label}`)),
+	];
+	if (config.ok) {
+		lines.push(
+			'',
+			`Configured allow rules: ${String(config.value.policy.allow.length)}`,
+			`Configured deny rules: ${String(config.value.policy.deny.length)}`,
+			`Protected denyPaths: ${String(config.value.policy.denyPaths.length)}`,
+			`Ignored uncovered tools: ${config.value.policy.ignoreTools.length > 0 ? config.value.policy.ignoreTools.join(', ') : '(none)'}`,
+		);
 	}
 
-	context.ui.notify(`Session allowlist rules:\n${rules.map(rule => `- ${rule.label}`).join('\n')}`, 'info');
+	context.ui.notify(lines.join('\n'), 'info');
 }
 
-async function applyScope(context: ExtensionCommandContext, scope: {input?: boolean; output?: boolean}): Promise<void> {
-	const result = await setReviewScope(configPath, scope);
+async function applyScope(
+	context: ExtensionCommandContext,
+	scope: {input?: boolean; output?: boolean; outputMode?: OutputMode; audit?: boolean; builtinDenyFloor?: boolean},
+): Promise<void> {
+	const result = await setReviewScope(getGlobalConfigPath(), scope);
 	if (result.ok) {
-		context.ui.notify(`Review inputs: ${String(result.value.review.input)}, review outputs: ${String(result.value.review.output)}.`, 'info');
+		const {review, policy} = result.value;
+		context.ui.notify(
+			`Saved: input=${String(review.input)}, outputMode=${review.outputMode}, builtinDenyFloor=${String(policy.builtinDenyFloor)}, audit=${String(review.audit)}.`,
+			'info',
+		);
 	} else {
 		context.ui.notify(`Agent Review: ${result.error}`, 'error');
 	}
 }
 
-async function handleScope(context: ExtensionCommandContext, stage: 'input' | 'output', argument: string): Promise<void> {
-	if (argument !== 'on' && argument !== 'off') {
-		context.ui.notify(`Usage: /agent-review ${stage} on|off`, 'error');
+async function handleOutputArg(context: ExtensionCommandContext, argument: string): Promise<void> {
+	if (!validOutputArgs.has(argument)) {
+		context.ui.notify('Usage: /agent-review output hybrid|all|deterministic|off|on', 'error');
 		return;
 	}
 
-	await applyScope(context, {[stage]: argument === 'on'});
+	const mode: OutputMode = argument === 'on' ? 'hybrid' : (argument as OutputMode);
+	await applyScope(context, {outputMode: mode, output: mode !== 'off'});
 }
 
-async function handleConfigMenu(context: ExtensionCommandContext, config: ConfigResult): Promise<void> {
+async function handleConfigMenu(context: ExtensionCommandContext, config: EffectiveConfigResult): Promise<void> {
 	if (!config.ok) {
 		context.ui.notify(`Agent Review config error: ${config.error}`, 'error');
 		return;
 	}
 
 	if (!context.hasUI) {
-		context.ui.notify('Interactive UI unavailable; use /agent-review input|output on|off.', 'error');
+		context.ui.notify('Interactive UI unavailable; use /agent-review input on|off or /agent-review output hybrid|all|deterministic|off.', 'error');
 		return;
 	}
 
@@ -81,7 +130,7 @@ async function handleConfigMenu(context: ExtensionCommandContext, config: Config
 }
 
 async function applyModelSpec(context: ExtensionCommandContext, spec: string): Promise<void> {
-	const result = await setReviewerModel(configPath, spec);
+	const result = await setReviewerModel(getGlobalConfigPath(), spec);
 	if (result.ok) {
 		context.ui.notify(`Reviewer model set to ${result.value.reviewer.provider}/${result.value.reviewer.model}.`, 'info');
 	} else {
@@ -89,7 +138,7 @@ async function applyModelSpec(context: ExtensionCommandContext, spec: string): P
 	}
 }
 
-async function handleModel(context: ExtensionCommandContext, config: ConfigResult, spec: string): Promise<void> {
+async function handleModel(context: ExtensionCommandContext, config: EffectiveConfigResult, spec: string): Promise<void> {
 	if (spec !== '') {
 		await applyModelSpec(context, spec);
 		return;
@@ -111,6 +160,100 @@ async function handleModel(context: ExtensionCommandContext, config: ConfigResul
 	}
 }
 
+function runSelfCheck(cwd: string): string[] {
+	const hasSecretGate = checkSecretGate({toolName: 'read', input: {path: '.env'}, cwd}).action === 'deny';
+	const hasDangerFloor = checkDangerFloor({toolName: 'bash', input: {command: 'rm -rf /'}, cwd}).action === 'deny';
+	const hasOutputDlp = scanOutputDeterministic('AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE').kind === 'definite-leak';
+	return [
+		'Self-check:',
+		`- Secret gate (.env): ${hasSecretGate ? 'PASS' : 'FAIL'}`,
+		`- Danger floor (rm -rf /): ${hasDangerFloor ? 'PASS' : 'FAIL'}`,
+		`- Output DLP (AWS key): ${hasOutputDlp ? 'PASS' : 'FAIL'}`,
+	];
+}
+
+async function handleSetup(context: ExtensionCommandContext, config: EffectiveConfigResult): Promise<void> {
+	if (!config.ok) {
+		context.ui.notify(`Agent Review config error: ${config.error}`, 'error');
+		return;
+	}
+
+	if (!context.hasUI) {
+		context.ui.notify(['Interactive setup requires a UI.', '', ...runSelfCheck(context.cwd)].join('\n'), 'info');
+		return;
+	}
+
+	const modelChoice = await openModelPicker(context, config.value);
+	if (modelChoice !== undefined) {
+		await applyModelSpec(context, modelChoice);
+	}
+
+	const modeChoice = await openOutputModePicker(context, config.value.review.outputMode);
+	if (modeChoice !== undefined) {
+		await applyScope(context, {input: true, outputMode: modeChoice, output: modeChoice !== 'off'});
+	}
+
+	context.ui.notify(['Agent Review setup complete.', '', ...runSelfCheck(context.cwd)].join('\n'), 'info');
+}
+
+function checkDryRunFloor(config: AgentReviewConfig, call: {toolName: string; input: unknown; cwd: string}): string | undefined {
+	const selfCheck = checkSelfProtection(call, {agentDir: resolveAgentDir()});
+	if (selfCheck.action === 'deny') {
+		return `Self-protected: ${call.toolName}\n\n${selfCheck.reason}`;
+	}
+
+	const gate = checkSecretGate(call);
+	if (gate.action === 'deny') {
+		return `Hard-denied: ${call.toolName}\n\n${gate.reason}`;
+	}
+
+	if (config.policy.builtinDenyFloor) {
+		const floor = checkDangerFloor(call);
+		if (floor.action === 'deny') {
+			return `Danger-floor denied: ${call.toolName}\n\n${floor.reason}`;
+		}
+	}
+
+	const denyPathHit = checkDenyPaths(call, config.policy.denyPaths);
+	return denyPathHit.matched ? `Would ask user (denyPaths): ${call.toolName}\n\n${denyPathHit.reason ?? 'Touches protected path.'}` : undefined;
+}
+
+function checkDryRunRules(state: RuntimeState, config: AgentReviewConfig, call: {toolName: string; input: unknown; cwd: string}): string | undefined {
+	const compiled = compileRules(config.policy.allow, config.policy.deny);
+	if (!compiled.ok) {
+		return `Invalid rules: ${compiled.error}`;
+	}
+
+	const denyMatch = matchesCompiledRules(call, compiled.value.deny);
+	if (denyMatch !== undefined) {
+		return `Rule-denied: ${call.toolName}\n\nMatched policy.deny ${denyMatch.toString()}`;
+	}
+
+	const sessionMatch = state.allowlist.matches(call);
+	if (sessionMatch !== undefined) {
+		return `Session-allowed: ${call.toolName}\n\nMatched rule: ${sessionMatch.label}`;
+	}
+
+	if (isIgnoredTool(call.toolName, config.policy.ignoreTools)) {
+		return `Ignored (allowed): ${call.toolName}\n\nMatched policy.ignoreTools.`;
+	}
+
+	const allowMatch = matchesCompiledRules(call, compiled.value.allow);
+	if (allowMatch !== undefined) {
+		return `Rule-allowed: ${call.toolName}\n\nMatched policy.allow ${allowMatch.toString()}`;
+	}
+
+	if (isSafeLocalRead(call, {allowExternalReadDirs: config.policy.allowExternalReadDirs, allowTempDir: config.policy.allowTempDir})) {
+		return `Fast-allowed: ${call.toolName}\n\nWorkspace-local or allowed read-only operation.`;
+	}
+
+	return undefined;
+}
+
+function checkDryRunDeterministic(state: RuntimeState, config: AgentReviewConfig, call: {toolName: string; input: unknown; cwd: string}): string | undefined {
+	return checkDryRunFloor(config, call) ?? checkDryRunRules(state, config, call);
+}
+
 async function runDryRunReview(
 	state: RuntimeState,
 	context: ExtensionCommandContext,
@@ -119,20 +262,9 @@ async function runDryRunReview(
 	input: unknown,
 ): Promise<void> {
 	const call = {toolName, input, cwd: context.cwd};
-	const gate = checkSecretGate(call);
-	if (gate.action === 'deny') {
-		context.ui.notify(`Hard-denied: ${toolName}\n\n${gate.reason}`, 'warning');
-		return;
-	}
-
-	const rule = state.allowlist.matches(call);
-	if (rule !== undefined) {
-		context.ui.notify(`Session-allowed: ${toolName}\n\nMatched rule: ${rule.label}`, 'info');
-		return;
-	}
-
-	if (isSafeLocalRead(call)) {
-		context.ui.notify(`Fast-allowed: ${toolName}\n\nWorkspace-local read-only operation.`, 'info');
+	const deterministic = checkDryRunDeterministic(state, config, call);
+	if (deterministic !== undefined) {
+		context.ui.notify(deterministic, deterministic.includes('allowed') ? 'info' : 'warning');
 		return;
 	}
 
@@ -158,7 +290,7 @@ async function runDryRunReview(
 	context.ui.notify(`Denied: ${toolName}\n\n${review.value.rationale}${alternative}${costLine}`, 'warning');
 }
 
-async function handleTest(state: RuntimeState, context: ExtensionCommandContext, config: ConfigResult, raw: string): Promise<void> {
+async function handleTest(state: RuntimeState, context: ExtensionCommandContext, config: EffectiveConfigResult, raw: string): Promise<void> {
 	if (!config.ok) {
 		context.ui.notify(`Agent Review config error: ${config.error}`, 'error');
 		return;
@@ -213,22 +345,27 @@ function appendLastReviews(lines: string[], state: RuntimeState): void {
 	}
 }
 
-function renderStatus(state: RuntimeState, config: ConfigResult): string {
+function renderStatus(state: RuntimeState, config: EffectiveConfigResult): string {
 	const snapshot = state.tracker.snapshot();
 	const rules = state.allowlist.list();
 	const lines = [
 		'Agent Review',
 		'',
-		`Config: ${configPath}`,
+		`Global config: ${config.ok ? config.sources.globalPath : getGlobalConfigPath()}`,
 		`Valid: ${String(config.ok)}`,
 		`Enabled for session: ${String(state.isReviewEnabled)}`,
 	];
 
 	if (config.ok) {
+		const {review, reviewer, policy} = config.value;
 		lines.push(
-			`Review inputs: ${String(config.value.review.input)}`,
-			`Review outputs: ${String(config.value.review.output)}`,
-			`Reviewer: ${config.value.reviewer.provider}/${config.value.reviewer.model}`,
+			`Project config: ${config.sources.isProjectLoaded && config.sources.projectPath !== undefined ? config.sources.projectPath : '(none / untrusted)'}`,
+			`Review inputs: ${String(review.input)}`,
+			`Output DLP mode: ${review.outputMode}`,
+			`Danger floor: ${String(policy.builtinDenyFloor)}`,
+			`Reviewer: ${reviewer.provider}/${reviewer.model}${reviewer.fallbacks.length > 0 ? ` (fallbacks: ${reviewer.fallbacks.join(', ')})` : ''}`,
+			`Toggle shortcut: ${review.toggleShortcut === '' ? '(disabled)' : review.toggleShortcut}`,
+			`Audit log: ${review.audit ? getAuditDir() : 'off'}`,
 		);
 	} else {
 		lines.push(`Error: ${config.error}`);
@@ -248,6 +385,15 @@ function renderStatus(state: RuntimeState, config: ConfigResult): string {
 	return lines.join('\n');
 }
 
+async function handleInputArg(context: ExtensionCommandContext, arg: string): Promise<void> {
+	if (arg !== 'on' && arg !== 'off') {
+		context.ui.notify('Usage: /agent-review input on|off', 'error');
+		return;
+	}
+
+	await applyScope(context, {input: arg === 'on'});
+}
+
 async function runSessionCommand(state: RuntimeState, context: ExtensionCommandContext, trimmed: string): Promise<boolean> {
 	if (trimmed === 'on' || trimmed === 'off') {
 		handleToggle(state, context, trimmed === 'on');
@@ -255,17 +401,17 @@ async function runSessionCommand(state: RuntimeState, context: ExtensionCommandC
 	}
 
 	if (trimmed === 'rules' || trimmed.startsWith('rules ')) {
-		handleRules(state, context, trimmed.slice('rules'.length).trim());
+		await handleRules(state, context, trimmed.slice('rules'.length).trim());
 		return true;
 	}
 
 	if (trimmed === 'input' || trimmed.startsWith('input ')) {
-		await handleScope(context, 'input', trimmed.slice('input'.length).trim());
+		await handleInputArg(context, trimmed.slice('input'.length).trim());
 		return true;
 	}
 
 	if (trimmed === 'output' || trimmed.startsWith('output ')) {
-		await handleScope(context, 'output', trimmed.slice('output'.length).trim());
+		await handleOutputArg(context, trimmed.slice('output'.length).trim());
 		return true;
 	}
 
@@ -273,8 +419,10 @@ async function runSessionCommand(state: RuntimeState, context: ExtensionCommandC
 }
 
 async function runConfigCommand(state: RuntimeState, context: ExtensionCommandContext, trimmed: string): Promise<void> {
-	const config = await loadConfigFromPath(configPath);
-	if (trimmed === 'config') {
+	const config = await loadCurrentConfig(state, context);
+	if (trimmed === 'setup') {
+		await handleSetup(context, config);
+	} else if (trimmed === 'config') {
 		await handleConfigMenu(context, config);
 	} else if (trimmed === 'model' || trimmed.startsWith('model ')) {
 		await handleModel(context, config, trimmed.slice('model'.length).trim());
@@ -289,7 +437,7 @@ async function runConfigCommand(state: RuntimeState, context: ExtensionCommandCo
 
 export function createAgentReviewCommand(state: RuntimeState): Omit<RegisteredCommand, 'name' | 'sourceInfo'> {
 	return {
-		description: 'Inspect or configure Agent Review permission autopilot.',
+		description: 'Inspect or configure Agent Review permission autopilot & output DLP.',
 		async handler(commandArguments, context) {
 			const trimmed = commandArguments.trim();
 			if (!(await runSessionCommand(state, context, trimmed))) {

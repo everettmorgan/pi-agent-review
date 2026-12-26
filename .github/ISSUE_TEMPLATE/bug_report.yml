@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a crash, incorrect block/error, or broken command
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: "pi-agent-review 0.4.0, pi 0.80.2, Node 22"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Command, tool call, or steps to reproduce (redact any secrets!).
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant config (redacted)
+      render: json
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output / status snapshot
+      description: Output from `/agent-review status` or error message.
+      render: text

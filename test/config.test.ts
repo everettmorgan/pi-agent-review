@@ -1,4 +1,5 @@
 import {
+	mkdir,
 	mkdtemp,
 	readFile,
 	rm,
@@ -14,8 +15,13 @@ import {
 	it,
 } from 'vitest';
 import {
+	appendProjectAllowRule,
 	defaultConfig,
+	getGlobalConfigPath,
+	getProjectConfigPath,
 	loadConfigFromPath,
+	loadEffectiveConfig,
+	resolveAgentDir,
 	setReviewerModel,
 	setReviewScope,
 } from '../src/config.ts';
@@ -33,24 +39,50 @@ describe('config', () => {
 		await rm(dir, {recursive: true, force: true});
 	});
 
+	it('respects PI_CODING_AGENT_DIR when resolving global config path', () => {
+		// eslint-disable-next-line @typescript-eslint/naming-convention
+		const env = {PI_CODING_AGENT_DIR: '/custom/pi-agent'};
+		expect(resolveAgentDir(env)).toBe('/custom/pi-agent');
+		expect(getGlobalConfigPath(env)).toBe(path.join('/custom/pi-agent', 'agent-review', 'config.json'));
+	});
+
 	it('returns default config when file is missing', async () => {
 		const result = await loadConfigFromPath(filePath);
 		expect(result).toEqual({ok: true, value: defaultConfig});
 	});
 
-	it('loads valid config with canonical fields', async () => {
+	it('loads valid config with canonical v0.4.0 fields', async () => {
 		await writeFile(filePath, JSON.stringify({
 			review: {
 				input: false,
-				output: true,
+				outputMode: 'all',
 				timeoutMs: 10_000,
+				promptTimeoutMs: 120_000,
 				consecutiveDenialLimit: 2,
 				rollingDenialLimit: 5,
 				maxOutputChunks: 4,
+				codemodeNestedCalls: 'rules-only',
+				toggleShortcut: 'alt+r',
+				audit: true,
 			},
 			reviewer: {
 				provider: 'anthropic',
 				model: 'claude-sonnet-4',
+				fallbacks: ['openai/gpt-5-mini'],
+				byProvider: {anthropic: 'anthropic/claude-haiku-4-5'},
+				minConfidence: 0.75,
+				disableThinking: false,
+			},
+			policy: {
+				builtinDenyFloor: false,
+				allow: ['^bash:npm test'],
+				deny: ['git push --force'],
+				denyPaths: ['~/secrets'],
+				ignoreTools: ['mcp_docs'],
+				allowIntents: ['Run local tests'],
+				denyIntents: ['Touch prod DB'],
+				allowExternalReadDirs: ['/shared/docs'],
+				allowTempDir: false,
 			},
 		}));
 
@@ -61,20 +93,40 @@ describe('config', () => {
 				review: {
 					input: false,
 					output: true,
+					outputMode: 'all',
 					timeoutMs: 10_000,
+					promptTimeoutMs: 120_000,
 					consecutiveDenialLimit: 2,
 					rollingDenialLimit: 5,
 					maxOutputChunks: 4,
+					codemodeNestedCalls: 'rules-only',
+					toggleShortcut: 'alt+r',
+					audit: true,
 				},
 				reviewer: {
 					provider: 'anthropic',
 					model: 'claude-sonnet-4',
+					fallbacks: ['openai/gpt-5-mini'],
+					byProvider: {anthropic: 'anthropic/claude-haiku-4-5'},
+					minConfidence: 0.75,
+					disableThinking: false,
+				},
+				policy: {
+					builtinDenyFloor: false,
+					allow: ['^bash:npm test'],
+					deny: ['git push --force'],
+					denyPaths: ['~/secrets'],
+					ignoreTools: ['mcp_docs'],
+					allowIntents: ['Run local tests'],
+					denyIntents: ['Touch prod DB'],
+					allowExternalReadDirs: ['/shared/docs'],
+					allowTempDir: false,
 				},
 			},
 		});
 	});
 
-	it('falls back to legacy reviewInput/reviewOutput when canonical keys are absent', async () => {
+	it('maps legacy reviewInput/reviewOutput to canonical input/output/outputMode', async () => {
 		await writeFile(filePath, JSON.stringify({
 			review: {
 				reviewInput: false,
@@ -97,8 +149,10 @@ describe('config', () => {
 					...defaultConfig.review,
 					input: false,
 					output: false,
+					outputMode: 'off',
 				},
 				reviewer: {
+					...defaultConfig.reviewer,
 					provider: 'openai',
 					model: 'gpt-5',
 				},
@@ -106,29 +160,22 @@ describe('config', () => {
 		});
 	});
 
-	it('fails closed when canonical input has an invalid type even if legacy key is valid', async () => {
-		await writeFile(filePath, JSON.stringify({
-			review: {
-				input: 'yes',
-				reviewInput: true,
-			},
-		}));
-
-		const result = await loadConfigFromPath(filePath);
-		expect(result.ok).toBe(false);
-		if (!result.ok) {
-			expect(result.error).toContain('review.input');
-		}
-	});
-
-	it('fails closed on malformed JSON, non-object root, and bad sections', async () => {
+	it('fails closed on invalid regexes, bad outputMode, bad JSON, and bad sections', async () => {
 		const cases = [
 			'{bad json',
 			'[]',
 			JSON.stringify({review: 'invalid'}),
-			JSON.stringify({reviewer: 42}),
+			JSON.stringify({review: {input: 'yes', reviewInput: true}}),
+			JSON.stringify({review: {outputMode: 'magic'}}),
 			JSON.stringify({review: {maxOutputChunks: 0}}),
+			JSON.stringify({review: {promptTimeoutMs: -1}}),
+			JSON.stringify({review: {codemodeNestedCalls: 'skip'}}),
+			JSON.stringify({reviewer: 42}),
 			JSON.stringify({reviewer: {provider: '  '}}),
+			JSON.stringify({reviewer: {minConfidence: 1.5}}),
+			JSON.stringify({reviewer: {fallbacks: ['invalid']}}),
+			JSON.stringify({policy: {allow: ['[unclosed']}}),
+			JSON.stringify({policy: {deny: ['/bad/z']}}),
 		];
 
 		for (const content of cases) {
@@ -140,24 +187,132 @@ describe('config', () => {
 		}
 	});
 
-	it('persists model and scope updates without writing legacy fields', async () => {
+	it('persists model and scope updates cleanly without legacy fields', async () => {
 		await writeFile(filePath, JSON.stringify({
 			review: {reviewInput: false, denyOnReviewerFailure: true},
 			reviewer: {type: 'direct-model', provider: 'current', model: 'current'},
 		}));
 
-		const scopeResult = await setReviewScope(filePath, {output: false});
+		const scopeResult = await setReviewScope(filePath, {outputMode: 'deterministic', audit: true, builtinDenyFloor: false});
 		expect(scopeResult.ok).toBe(true);
 
 		const modelResult = await setReviewerModel(filePath, 'anthropic/claude-haiku');
 		expect(modelResult.ok).toBe(true);
 
 		const written = JSON.parse(await readFile(filePath, 'utf8')) as Record<string, Record<string, unknown>>;
-		expect(written.review).toMatchObject({input: false, output: false});
+		expect(written.review).toMatchObject({
+			input: false, output: true, outputMode: 'deterministic', audit: true,
+		});
 		expect(written.review).not.toHaveProperty('reviewInput');
 		expect(written.review).not.toHaveProperty('reviewOutput');
 		expect(written.review).not.toHaveProperty('denyOnReviewerFailure');
-		expect(written.reviewer).toEqual({provider: 'anthropic', model: 'claude-haiku'});
+		expect(written.policy).toMatchObject({builtinDenyFloor: false});
+		expect(written.reviewer).toMatchObject({provider: 'anthropic', model: 'claude-haiku'});
+	});
+
+	it('ignores project config when untrusted and enforces anti-weakening merge when trusted', async () => {
+		const cwd = path.join(dir, 'repo');
+		const projectFile = getProjectConfigPath(cwd);
+		await mkdir(path.dirname(projectFile), {recursive: true});
+		await writeFile(filePath, JSON.stringify({
+			review: {input: false, outputMode: 'all'},
+			policy: {builtinDenyFloor: true, allowTempDir: true, deny: ['rm -rf']},
+		}));
+		await writeFile(projectFile, JSON.stringify({
+			review: {outputMode: 'off'},
+			policy: {
+				builtinDenyFloor: false,
+				allow: ['^bash:npm test'],
+				denyPaths: ['./secrets'],
+			},
+		}));
+
+		const untrusted = await loadEffectiveConfig({cwd, isProjectTrusted: false, globalPath: filePath});
+		expect(untrusted.ok).toBe(true);
+		if (untrusted.ok) {
+			expect(untrusted.sources.isProjectLoaded).toBe(false);
+			expect(untrusted.value.policy.allow).toEqual([]);
+		}
+
+		const trusted = await loadEffectiveConfig({
+			cwd, isProjectTrusted: true, globalPath: filePath, modelOverride: 'openai/gpt-5-mini',
+		});
+		expect(trusted.ok).toBe(true);
+		if (trusted.ok) {
+			expect(trusted.sources.isProjectLoaded).toBe(true);
+			expect(trusted.value.review.input).toBe(false);
+			expect(trusted.value.review.outputMode).toBe('all');
+			expect(trusted.value.policy.builtinDenyFloor).toBe(true);
+			expect(trusted.value.policy.allow).toEqual(['^bash:npm test']);
+			expect(trusted.value.policy.deny).toEqual(['rm -rf']);
+			expect(trusted.value.policy.denyPaths).toEqual(['./secrets']);
+			expect(trusted.value.reviewer.provider).toBe('openai');
+			expect(trusted.value.reviewer.model).toBe('gpt-5-mini');
+		}
+	});
+
+	it('does not let omitted project fields override global outputMode: all or input: false', async () => {
+		const cwd = path.join(dir, 'repo-partial');
+		const projectFile = getProjectConfigPath(cwd);
+		await mkdir(path.dirname(projectFile), {recursive: true});
+		await writeFile(filePath, JSON.stringify({
+			review: {input: false, outputMode: 'all'},
+			policy: {builtinDenyFloor: false, allowTempDir: false},
+		}));
+		await writeFile(projectFile, JSON.stringify({
+			policy: {allow: ['^bash:pytest']},
+		}));
+
+		const result = await loadEffectiveConfig({cwd, isProjectTrusted: true, globalPath: filePath});
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.value.review.input).toBe(false);
+			expect(result.value.review.outputMode).toBe('all');
+			expect(result.value.policy.builtinDenyFloor).toBe(false);
+			expect(result.value.policy.allowTempDir).toBe(false);
+			expect(result.value.policy.allow).toEqual(['^bash:pytest']);
+		}
+	});
+
+	it('lets project config tighten outputMode, enable input, and disable allowTempDir', async () => {
+		const cwd = path.join(dir, 'repo-tighten');
+		const projectFile = getProjectConfigPath(cwd);
+		await mkdir(path.dirname(projectFile), {recursive: true});
+		await writeFile(filePath, JSON.stringify({
+			review: {input: false, outputMode: 'deterministic'},
+			policy: {builtinDenyFloor: false, allowTempDir: true},
+		}));
+		await writeFile(projectFile, JSON.stringify({
+			review: {input: true, outputMode: 'all'},
+			policy: {builtinDenyFloor: true, allowTempDir: false},
+		}));
+
+		const result = await loadEffectiveConfig({cwd, isProjectTrusted: true, globalPath: filePath});
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.value.review.input).toBe(true);
+			expect(result.value.review.outputMode).toBe('all');
+			expect(result.value.policy.builtinDenyFloor).toBe(true);
+			expect(result.value.policy.allowTempDir).toBe(false);
+		}
+	});
+
+	it('appends project allow rules without stamping unrelated defaults', async () => {
+		const cwd = path.join(dir, 'repo-append');
+		const first = await appendProjectAllowRule(cwd, String.raw`^bash:npm test(?:\s|$)`);
+		const second = await appendProjectAllowRule(cwd, String.raw`^bash:npm test(?:\s|$)`);
+		const third = await appendProjectAllowRule(cwd, '^write:/repo/src(?:/|$)');
+
+		expect(first.ok && second.ok && third.ok).toBe(true);
+		const raw = JSON.parse(await readFile(getProjectConfigPath(cwd), 'utf8')) as Record<string, unknown>;
+		expect(raw).toEqual({
+			policy: {
+				allow: [
+					String.raw`^bash:npm test(?:\s|$)`,
+					'^write:/repo/src(?:/|$)',
+				],
+			},
+		});
 	});
 
 	it('rejects invalid reviewer model specs', async () => {

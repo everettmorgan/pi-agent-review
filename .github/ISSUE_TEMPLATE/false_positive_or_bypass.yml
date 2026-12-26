@@ -1,0 +1,38 @@
+name: False positive / Bypass
+description: Report an over-eager block/ask or a non-sensitive rule gap (for exploitable secret leaks use Security tab)
+labels: ["policy"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security note:** If you found an exploitable secret-leak or Layer-0 self-protection bypass, please report it privately via **Security -> Report a vulnerability** instead of a public issue.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Report type
+      options:
+        - False positive (safe action asked or blocked)
+        - Non-sensitive bypass / missing rule
+        - Output DLP false positive or missed pattern
+    validations:
+      required: true
+  - type: input
+    id: layer
+    attributes:
+      label: Layer / stage (if known)
+      placeholder: "e.g. secret-gate, danger-floor, safe-read, output-scanner, classifier"
+  - type: textarea
+    id: call
+    attributes:
+      label: Tool call or sample output (redacted!)
+      description: Exact tool name and JSON arguments or synthetic output snippet.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: expected
+    attributes:
+      label: Expected vs actual verdict
+      placeholder: "Expected allow, got ask/deny (why?)"
+    validations:
+      required: true

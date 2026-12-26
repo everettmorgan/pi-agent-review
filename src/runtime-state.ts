@@ -5,10 +5,17 @@ import {SessionAllowlist} from './policy/session-allowlist.ts';
 export type InputVerdict =
 	| 'fast-allow'
 	| 'session-allow'
+	| 'user-allow-rule'
+	| 'ignored-tool'
+	| 'codemode-fast-allow'
 	| 'allow'
 	| 'user-allow'
 	| 'user-allow-session'
+	| 'user-allow-project'
 	| 'user-deny'
+	| 'user-deny-rule'
+	| 'self-protect'
+	| 'danger-floor'
 	| 'hard-deny'
 	| 'deny'
 	| 'failure';
@@ -38,6 +45,9 @@ export type ReviewTally = {
 
 export type RuntimeState = {
 	isReviewEnabled: boolean;
+	cliEnabledOverride: boolean | undefined;
+	modelOverride: string | undefined;
+	sessionId: string;
 	allowlist: SessionAllowlist;
 	tracker: DenialTracker;
 	tally: ReviewTally;
@@ -49,6 +59,9 @@ export type RuntimeState = {
 export function createRuntimeState(limits: DenialTrackerLimits = defaultConfig.review): RuntimeState {
 	return {
 		isReviewEnabled: true,
+		cliEnabledOverride: undefined,
+		modelOverride: undefined,
+		sessionId: 'default',
 		allowlist: new SessionAllowlist(),
 		tracker: new DenialTracker(limits),
 		tally: {allowed: 0, asked: 0, blocked: 0},
@@ -59,7 +72,7 @@ export function createRuntimeState(limits: DenialTrackerLimits = defaultConfig.r
 }
 
 export function resetSessionState(state: RuntimeState, limits: DenialTrackerLimits = defaultConfig.review): void {
-	state.isReviewEnabled = true;
+	state.isReviewEnabled = state.cliEnabledOverride ?? true;
 	state.allowlist.clear();
 	state.tracker = new DenialTracker(limits);
 	state.tally = {allowed: 0, asked: 0, blocked: 0};

@@ -1,8 +1,14 @@
-import {realpathSync} from 'node:fs';
 import path from 'node:path';
 import {isRecord} from '../shared/guards.ts';
+import {
+	defaultResolveRealPath,
+	normalizeToolPath,
+	stripToolPathDecorators,
+	type PathResolver,
+} from './path-normalize.ts';
+import {extractShellPathTokens} from './shell-parse.ts';
 
-export type PathResolver = (targetPath: string) => string | undefined;
+export {defaultResolveRealPath, type PathResolver} from './path-normalize.ts';
 
 export type GateResult = {action: 'allow'} | {action: 'deny'; reason: string};
 
@@ -78,14 +84,6 @@ const globPattern = /[*?\[]/v;
 // eslint-disable-next-line no-useless-escape, regexp/no-useless-escape
 const shellSplitPattern = /[\s"\&'\(\),;<>`\|]+/v;
 
-export function defaultResolveRealPath(targetPath: string): string | undefined {
-	try {
-		return realpathSync(targetPath);
-	} catch {
-		return undefined;
-	}
-}
-
 function collectFromArray(
 	items: unknown[],
 	inheritedKind: 'path' | 'command' | undefined,
@@ -159,10 +157,10 @@ function classifyKey(lowerKey: string): 'path' | 'command' | undefined {
 }
 
 function normalizeToken(raw: string): string {
-	const cleaned = raw
+	const cleaned = stripToolPathDecorators(raw)
 		.replaceAll('\\', '/')
 		.toLowerCase()
-		.replace(/^[@~]+/v, '');
+		.replace(/^(?:\$home|\$\{home\}|~)(?=$|\/)/v, '');
 	if (cleaned === '') {
 		return '';
 	}
@@ -219,7 +217,7 @@ function tokenizeAndCheck(value: string): boolean {
 	return false;
 }
 
-function checkStructuredPath(candidate: string, cwd: string, resolveRealPath: PathResolver): boolean {
+export function isSecretPath(candidate: string, cwd: string, resolveRealPath: PathResolver = defaultResolveRealPath): boolean {
 	if (matchesSecretToken(candidate) || tokenizeAndCheck(candidate)) {
 		return true;
 	}
@@ -228,21 +226,41 @@ function checkStructuredPath(candidate: string, cwd: string, resolveRealPath: Pa
 		return false;
 	}
 
-	const resolved = path.resolve(cwd, candidate);
-	if (matchesSecretToken(resolved)) {
+	const norm = normalizeToolPath(candidate, cwd, resolveRealPath);
+	if (matchesSecretToken(norm.lexical)) {
 		return true;
 	}
 
-	const real = resolveRealPath(resolved);
-	return real !== undefined && matchesSecretToken(real);
+	return norm.real !== undefined && matchesSecretToken(norm.real);
+}
+
+function checkCommandValue(value: string, cwd: string, resolveRealPath: PathResolver): boolean {
+	if (tokenizeAndCheck(value)) {
+		return true;
+	}
+
+	for (const token of extractShellPathTokens(value)) {
+		if (expandTokenVariants(token).some(variant => matchesSecretToken(variant))) {
+			return true;
+		}
+
+		if (!globPattern.test(token) && (token.includes('/') || token.includes('~') || token.startsWith('$HOME'))) {
+			const norm = normalizeToolPath(token, cwd, resolveRealPath);
+			if (norm.real !== undefined && matchesSecretToken(norm.real)) {
+				return true;
+			}
+		}
+	}
+
+	return false;
 }
 
 function checkCandidate(candidate: Candidate, cwd: string, resolveRealPath: PathResolver): boolean {
 	if (candidate.kind === 'path') {
-		return checkStructuredPath(candidate.value, cwd, resolveRealPath);
+		return isSecretPath(candidate.value, cwd, resolveRealPath);
 	}
 
-	return tokenizeAndCheck(candidate.value);
+	return checkCommandValue(candidate.value, cwd, resolveRealPath);
 }
 
 export function checkSecretGate(call: GateCall, resolveRealPath: PathResolver = defaultResolveRealPath): GateResult {
