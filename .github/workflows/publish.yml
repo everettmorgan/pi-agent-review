@@ -22,5 +22,5 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
-      - name: Publish to npm
-        run: npm publish --provenance --access public
+      - name: Stage publish to npm
+        run: npm stage publish --provenance --access public
