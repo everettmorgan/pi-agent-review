@@ -6,7 +6,7 @@ import {
 	it,
 	vi,
 } from 'vitest';
-import {defaultConfig, type AgentReviewConfig} from '../src/config.ts';
+import {defaultConfig, type AutoGuardConfig} from '../src/config.ts';
 import {reviewToolCall, type ReviewSessionContext} from '../src/review/input-reviewer.ts';
 
 const {completeMock} = vi.hoisted(() => ({completeMock: vi.fn()}));
@@ -83,7 +83,7 @@ describe('reviewToolCall', () => {
 				getApiKeyAndHeaders: vi.fn().mockResolvedValue({ok: true, headers: {authorization: 'Bearer tok'}}),
 			},
 		});
-		const config: AgentReviewConfig = {
+		const config: AutoGuardConfig = {
 			...defaultConfig,
 			reviewer: {
 				...defaultConfig.reviewer,
@@ -116,7 +116,7 @@ describe('reviewToolCall', () => {
 	});
 
 	it('includes bounded allowIntents/denyIntents and zero-plaintext denyPaths hint in system prompt', async () => {
-		const config: AgentReviewConfig = {
+		const config: AutoGuardConfig = {
 			...defaultConfig,
 			policy: {
 				...defaultConfig.policy,
@@ -167,7 +167,7 @@ describe('reviewToolCall', () => {
 				getApiKeyAndHeaders: vi.fn().mockResolvedValue({ok: true, apiKey: 'fallback-key'}),
 			},
 		});
-		const config: AgentReviewConfig = {
+		const config: AutoGuardConfig = {
 			...defaultConfig,
 			reviewer: {
 				...defaultConfig.reviewer,
@@ -212,7 +212,7 @@ describe('reviewToolCall', () => {
 				getApiKeyAndHeaders: vi.fn(),
 			},
 		});
-		const config: AgentReviewConfig = {
+		const config: AutoGuardConfig = {
 			...defaultConfig,
 			reviewer: {
 				...defaultConfig.reviewer,
@@ -247,7 +247,7 @@ describe('reviewToolCall', () => {
 		const disabledOpts = completeMock.mock.calls[0]?.[2] as {thinkingEnabled?: boolean; cacheRetention?: string; sessionId?: string};
 		expect(disabledOpts.thinkingEnabled).toBe(false);
 		expect(disabledOpts.cacheRetention).toBe('short');
-		expect(disabledOpts.sessionId).toBe('agent-review:default');
+		expect(disabledOpts.sessionId).toBe('auto-guard:default');
 	});
 
 	it('warns the reviewer when arguments were truncated', async () => {

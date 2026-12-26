@@ -100,7 +100,7 @@ function blockLeak(
 
 	context.abort();
 	const message = [
-		`Agent Review blocked this tool output because it appears to contain sensitive information${labels}: ${info.rationale}.`,
+		`Auto Guard blocked this tool output because it appears to contain sensitive information${labels}: ${info.rationale}.`,
 		'Execution has been stopped. Do not attempt to retrieve or transmit this data.',
 	].join(' ');
 	return withheldResult(message);
@@ -114,7 +114,7 @@ function handleOutputFailure(
 	review: Extract<Awaited<ReturnType<typeof reviewToolOutput>>, {ok: false}>,
 ): WithheldResult {
 	if (review.aborted === true) {
-		return withheldResult('Agent Review withheld this tool output because the turn was aborted during output review.');
+		return withheldResult('Auto Guard withheld this tool output because the turn was aborted during output review.');
 	}
 
 	state.tally.blocked += 1;
@@ -132,7 +132,7 @@ function handleOutputFailure(
 		chunksReviewed: review.chunksReviewed,
 		cost: review.cost,
 	});
-	return withheldResult(`Agent Review withheld this tool output because it could not be inspected (${review.error}). The output was not exposed.`);
+	return withheldResult(`Auto Guard withheld this tool output because it could not be inspected (${review.error}). The output was not exposed.`);
 }
 
 function handleOutputOutcome(
@@ -237,7 +237,7 @@ export function createToolResultHandler(pi: ExtensionAPI, state: RuntimeState) {
 				detail: `Output review withheld ${event.toolName}: invalid config (${configResult.error}).`,
 			});
 			updateStatusBar(context, state);
-			return withheldResult(`Agent Review withheld this tool output because configuration is invalid (${configResult.error}). The output was not exposed.`);
+			return withheldResult(`Auto Guard withheld this tool output because configuration is invalid (${configResult.error}). The output was not exposed.`);
 		}
 
 		const config = configResult.value;

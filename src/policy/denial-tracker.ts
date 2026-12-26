@@ -63,13 +63,13 @@ export class DenialTracker {
 		}
 
 		if (this.consecutiveDenials >= this.limits.consecutiveDenialLimit) {
-			this.trippedReason = `Agent Review circuit breaker tripped after ${String(this.consecutiveDenials)} consecutive denials.`;
+			this.trippedReason = `Auto Guard circuit breaker tripped after ${String(this.consecutiveDenials)} consecutive denials.`;
 			return {tripped: true, reason: this.trippedReason};
 		}
 
 		const rollingDenials = this.countRollingDenials();
 		if (rollingDenials >= this.limits.rollingDenialLimit) {
-			this.trippedReason = `Agent Review circuit breaker tripped after ${String(rollingDenials)} denials in the rolling window.`;
+			this.trippedReason = `Auto Guard circuit breaker tripped after ${String(rollingDenials)} denials in the rolling window.`;
 			return {tripped: true, reason: this.trippedReason};
 		}
 

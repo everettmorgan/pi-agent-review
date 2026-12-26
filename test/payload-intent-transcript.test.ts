@@ -76,10 +76,10 @@ describe('trusted intent and transcript', () => {
 
 	it('excludes custom entries from compacted transcript and keeps tail', () => {
 		const branch = [
-			{type: 'custom', customType: 'agent-review-log', data: {message: 'secret review note'}},
+			{type: 'custom', customType: 'auto-guard-log', data: {message: 'secret review note'}},
 			{type: 'message', message: {role: 'user', content: 'first'}},
 			{type: 'message', message: {role: 'assistant', content: [{type: 'text', text: 'second'}]}},
-			{type: 'message', message: {role: 'custom', customType: 'agent-review-log', content: 'ignored'}},
+			{type: 'message', message: {role: 'custom', customType: 'auto-guard-log', content: 'ignored'}},
 			{type: 'message', message: {role: 'toolResult', content: [{type: 'text', text: 'third'}]}},
 		];
 

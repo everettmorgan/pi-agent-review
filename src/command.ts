@@ -6,7 +6,7 @@ import {
 	resolveAgentDir,
 	setReviewerModel,
 	setReviewScope,
-	type AgentReviewConfig,
+	type AutoGuardConfig,
 	type EffectiveConfigResult,
 	type OutputMode,
 } from './config.ts';
@@ -29,7 +29,7 @@ import {openConfigMenu, openModelPicker, openOutputModePicker} from './ui/picker
 import {updateStatusBar} from './ui/review-log.ts';
 
 const usage = [
-	'Usage: /agent-review status | setup | on | off | config | input on|off',
+	'Usage: /auto-guard status | setup | on | off | config | input on|off',
 	'| output hybrid|all|deterministic|off|on | model [current|provider/model]',
 	'| rules [clear] | test <tool-name> <json-args>',
 ].join(' ');
@@ -52,7 +52,7 @@ async function loadCurrentConfig(state: RuntimeState, context: ExtensionCommandC
 function handleToggle(state: RuntimeState, context: ExtensionCommandContext, isEnabled: boolean): void {
 	state.isReviewEnabled = isEnabled;
 	updateStatusBar(context, state);
-	context.ui.notify(`Agent Review ${isEnabled ? 'enabled' : 'disabled'} for this session.`, 'info');
+	context.ui.notify(`Auto Guard ${isEnabled ? 'enabled' : 'disabled'} for this session.`, 'info');
 }
 
 async function handleRules(state: RuntimeState, context: ExtensionCommandContext, subargument: string): Promise<void> {
@@ -63,7 +63,7 @@ async function handleRules(state: RuntimeState, context: ExtensionCommandContext
 	}
 
 	if (subargument !== '') {
-		context.ui.notify('Usage: /agent-review rules [clear]', 'error');
+		context.ui.notify('Usage: /auto-guard rules [clear]', 'error');
 		return;
 	}
 
@@ -98,13 +98,13 @@ async function applyScope(
 			'info',
 		);
 	} else {
-		context.ui.notify(`Agent Review: ${result.error}`, 'error');
+		context.ui.notify(`Auto Guard: ${result.error}`, 'error');
 	}
 }
 
 async function handleOutputArg(context: ExtensionCommandContext, argument: string): Promise<void> {
 	if (!validOutputArgs.has(argument)) {
-		context.ui.notify('Usage: /agent-review output hybrid|all|deterministic|off|on', 'error');
+		context.ui.notify('Usage: /auto-guard output hybrid|all|deterministic|off|on', 'error');
 		return;
 	}
 
@@ -114,12 +114,12 @@ async function handleOutputArg(context: ExtensionCommandContext, argument: strin
 
 async function handleConfigMenu(context: ExtensionCommandContext, config: EffectiveConfigResult): Promise<void> {
 	if (!config.ok) {
-		context.ui.notify(`Agent Review config error: ${config.error}`, 'error');
+		context.ui.notify(`Auto Guard config error: ${config.error}`, 'error');
 		return;
 	}
 
 	if (!context.hasUI) {
-		context.ui.notify('Interactive UI unavailable; use /agent-review input on|off or /agent-review output hybrid|all|deterministic|off.', 'error');
+		context.ui.notify('Interactive UI unavailable; use /auto-guard input on|off or /auto-guard output hybrid|all|deterministic|off.', 'error');
 		return;
 	}
 
@@ -134,7 +134,7 @@ async function applyModelSpec(context: ExtensionCommandContext, spec: string): P
 	if (result.ok) {
 		context.ui.notify(`Reviewer model set to ${result.value.reviewer.provider}/${result.value.reviewer.model}.`, 'info');
 	} else {
-		context.ui.notify(`Agent Review: ${result.error}`, 'error');
+		context.ui.notify(`Auto Guard: ${result.error}`, 'error');
 	}
 }
 
@@ -145,12 +145,12 @@ async function handleModel(context: ExtensionCommandContext, config: EffectiveCo
 	}
 
 	if (!config.ok) {
-		context.ui.notify(`Agent Review config error: ${config.error}`, 'error');
+		context.ui.notify(`Auto Guard config error: ${config.error}`, 'error');
 		return;
 	}
 
 	if (!context.hasUI) {
-		context.ui.notify(`Agent Review reviewer model: ${config.value.reviewer.provider}/${config.value.reviewer.model}`, 'info');
+		context.ui.notify(`Auto Guard reviewer model: ${config.value.reviewer.provider}/${config.value.reviewer.model}`, 'info');
 		return;
 	}
 
@@ -174,7 +174,7 @@ function runSelfCheck(cwd: string): string[] {
 
 async function handleSetup(context: ExtensionCommandContext, config: EffectiveConfigResult): Promise<void> {
 	if (!config.ok) {
-		context.ui.notify(`Agent Review config error: ${config.error}`, 'error');
+		context.ui.notify(`Auto Guard config error: ${config.error}`, 'error');
 		return;
 	}
 
@@ -193,10 +193,10 @@ async function handleSetup(context: ExtensionCommandContext, config: EffectiveCo
 		await applyScope(context, {input: true, outputMode: modeChoice, output: modeChoice !== 'off'});
 	}
 
-	context.ui.notify(['Agent Review setup complete.', '', ...runSelfCheck(context.cwd)].join('\n'), 'info');
+	context.ui.notify(['Auto Guard setup complete.', '', ...runSelfCheck(context.cwd)].join('\n'), 'info');
 }
 
-function checkDryRunFloor(config: AgentReviewConfig, call: {toolName: string; input: unknown; cwd: string}): string | undefined {
+function checkDryRunFloor(config: AutoGuardConfig, call: {toolName: string; input: unknown; cwd: string}): string | undefined {
 	const selfCheck = checkSelfProtection(call, {agentDir: resolveAgentDir()});
 	if (selfCheck.action === 'deny') {
 		return `Self-protected: ${call.toolName}\n\n${selfCheck.reason}`;
@@ -218,7 +218,7 @@ function checkDryRunFloor(config: AgentReviewConfig, call: {toolName: string; in
 	return denyPathHit.matched ? `Would ask user (denyPaths): ${call.toolName}\n\n${denyPathHit.reason ?? 'Touches protected path.'}` : undefined;
 }
 
-function checkDryRunRules(state: RuntimeState, config: AgentReviewConfig, call: {toolName: string; input: unknown; cwd: string}): string | undefined {
+function checkDryRunRules(state: RuntimeState, config: AutoGuardConfig, call: {toolName: string; input: unknown; cwd: string}): string | undefined {
 	const compiled = compileRules(config.policy.allow, config.policy.deny);
 	if (!compiled.ok) {
 		return `Invalid rules: ${compiled.error}`;
@@ -250,14 +250,14 @@ function checkDryRunRules(state: RuntimeState, config: AgentReviewConfig, call: 
 	return undefined;
 }
 
-function checkDryRunDeterministic(state: RuntimeState, config: AgentReviewConfig, call: {toolName: string; input: unknown; cwd: string}): string | undefined {
+function checkDryRunDeterministic(state: RuntimeState, config: AutoGuardConfig, call: {toolName: string; input: unknown; cwd: string}): string | undefined {
 	return checkDryRunFloor(config, call) ?? checkDryRunRules(state, config, call);
 }
 
 async function runDryRunReview(
 	state: RuntimeState,
 	context: ExtensionCommandContext,
-	config: AgentReviewConfig,
+	config: AutoGuardConfig,
 	toolName: string,
 	input: unknown,
 ): Promise<void> {
@@ -292,13 +292,13 @@ async function runDryRunReview(
 
 async function handleTest(state: RuntimeState, context: ExtensionCommandContext, config: EffectiveConfigResult, raw: string): Promise<void> {
 	if (!config.ok) {
-		context.ui.notify(`Agent Review config error: ${config.error}`, 'error');
+		context.ui.notify(`Auto Guard config error: ${config.error}`, 'error');
 		return;
 	}
 
 	const firstSpace = raw.indexOf(' ');
 	if (firstSpace === -1) {
-		context.ui.notify('Usage: /agent-review test <tool-name> <json-args>', 'error');
+		context.ui.notify('Usage: /auto-guard test <tool-name> <json-args>', 'error');
 		return;
 	}
 
@@ -307,7 +307,7 @@ async function handleTest(state: RuntimeState, context: ExtensionCommandContext,
 	try {
 		input = JSON.parse(raw.slice(firstSpace + 1));
 	} catch (error: unknown) {
-		context.ui.notify(`Agent Review: invalid JSON args: ${errorMessage(error)}`, 'error');
+		context.ui.notify(`Auto Guard: invalid JSON args: ${errorMessage(error)}`, 'error');
 		return;
 	}
 
@@ -349,7 +349,7 @@ function renderStatus(state: RuntimeState, config: EffectiveConfigResult): strin
 	const snapshot = state.tracker.snapshot();
 	const rules = state.allowlist.list();
 	const lines = [
-		'Agent Review',
+		'Auto Guard',
 		'',
 		`Global config: ${config.ok ? config.sources.globalPath : getGlobalConfigPath()}`,
 		`Valid: ${String(config.ok)}`,
@@ -387,7 +387,7 @@ function renderStatus(state: RuntimeState, config: EffectiveConfigResult): strin
 
 async function handleInputArg(context: ExtensionCommandContext, arg: string): Promise<void> {
 	if (arg !== 'on' && arg !== 'off') {
-		context.ui.notify('Usage: /agent-review input on|off', 'error');
+		context.ui.notify('Usage: /auto-guard input on|off', 'error');
 		return;
 	}
 
@@ -435,9 +435,9 @@ async function runConfigCommand(state: RuntimeState, context: ExtensionCommandCo
 	}
 }
 
-export function createAgentReviewCommand(state: RuntimeState): Omit<RegisteredCommand, 'name' | 'sourceInfo'> {
+export function createAutoGuardCommand(state: RuntimeState): Omit<RegisteredCommand, 'name' | 'sourceInfo'> {
 	return {
-		description: 'Inspect or configure Agent Review permission autopilot & output DLP.',
+		description: 'Inspect or configure Auto Guard permission autopilot & output DLP.',
 		async handler(commandArguments, context) {
 			const trimmed = commandArguments.trim();
 			if (!(await runSessionCommand(state, context, trimmed))) {

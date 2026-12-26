@@ -141,7 +141,7 @@ function buildEscalationTitle(cwd: string, params: EscalationParams): string {
 	const safeCwd = sanitizeDisplayText(cwd, 200);
 	const safeWhy = sanitizeDisplayText(params.rationale, 400);
 	const lines = [
-		`Agent Review: allow ${safeTool}?`,
+		`Auto Guard: allow ${safeTool}?`,
 		`Tool: ${safeTool}`,
 		`Cwd: ${safeCwd}`,
 		`Args: ${formatArgsPreview(params.toolName, params.input)}`,

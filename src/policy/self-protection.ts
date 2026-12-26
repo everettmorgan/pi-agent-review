@@ -90,11 +90,11 @@ function buildProtectedSets(callCwd: string, options: SelfProtectionOptions, res
 
 	addWithReal(noReadOrWrite, path.join(agentDir, 'auth.json'), resolveRealPath);
 
-	for (const entry of ['agent-review', 'settings.json', 'extensions', 'npm']) {
+	for (const entry of ['auto-guard', 'agent-review', 'settings.json', 'extensions', 'npm']) {
 		addWithReal(noWrite, path.join(agentDir, entry), resolveRealPath);
 	}
 
-	for (const entry of ['agent-review.json', 'settings.json', 'extensions', 'npm']) {
+	for (const entry of ['auto-guard.json', 'agent-review.json', 'settings.json', 'extensions', 'npm']) {
 		addWithReal(noWrite, path.join(cwd, '.pi', entry), resolveRealPath);
 	}
 

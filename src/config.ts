@@ -48,7 +48,7 @@ export type PolicyConfig = {
 	allowTempDir: boolean;
 };
 
-export type AgentReviewConfig = {
+export type AutoGuardConfig = {
 	review: ReviewConfig;
 	reviewer: ReviewerConfig;
 	policy: PolicyConfig;
@@ -62,11 +62,11 @@ export type ReviewScope = {
 	builtinDenyFloor?: boolean;
 };
 
-export type ConfigResult = {ok: true; value: AgentReviewConfig} | {ok: false; error: string};
+export type ConfigResult = {ok: true; value: AutoGuardConfig} | {ok: false; error: string};
 
 export type EffectiveConfigResult = {
 	ok: true;
-	value: AgentReviewConfig;
+	value: AutoGuardConfig;
 	sources: {
 		globalPath: string;
 		projectPath?: string;
@@ -89,16 +89,24 @@ export function resolveAgentDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export function getGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+	return path.join(resolveAgentDir(env), 'auto-guard', 'config.json');
+}
+
+export function getLegacyGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
 	return path.join(resolveAgentDir(env), 'agent-review', 'config.json');
 }
 
 export function getProjectConfigPath(cwd: string): string {
+	return path.join(path.resolve(cwd), '.pi', 'auto-guard.json');
+}
+
+export function getLegacyProjectConfigPath(cwd: string): string {
 	return path.join(path.resolve(cwd), '.pi', 'agent-review.json');
 }
 
 export const configPath = getGlobalConfigPath();
 
-export const defaultConfig: AgentReviewConfig = {
+export const defaultConfig: AutoGuardConfig = {
 	review: {
 		input: true,
 		output: true,
@@ -620,7 +628,7 @@ type ProjectExplicitFlags = {
 };
 
 type ParsedProjectResult =
-	| {ok: true; value: AgentReviewConfig; explicit: ProjectExplicitFlags}
+	| {ok: true; value: AutoGuardConfig; explicit: ProjectExplicitFlags}
 	| {ok: false; error: string};
 
 function pickStricterOutputMode(baseMode: OutputMode, projectMode: OutputMode | undefined): OutputMode {
@@ -635,7 +643,7 @@ function hasDefinedKey(record: Record<string, unknown> | undefined, keys: readon
 	return record !== undefined && keys.some(key => record[key] !== undefined);
 }
 
-function readProjectExplicitFlags(parsed: unknown, config: AgentReviewConfig): ProjectExplicitFlags {
+function readProjectExplicitFlags(parsed: unknown, config: AutoGuardConfig): ProjectExplicitFlags {
 	if (!isRecord(parsed)) {
 		return {hasInput: false, hasBuiltinDenyFloor: false, hasAllowTempDir: false};
 	}
@@ -674,7 +682,7 @@ function dedupeUnion(base: readonly string[], extra: readonly string[]): string[
 	return [...new Set([...base, ...extra])];
 }
 
-function mergeProjectConfig(base: AgentReviewConfig, project: AgentReviewConfig, explicit: ProjectExplicitFlags): AgentReviewConfig {
+function mergeProjectConfig(base: AutoGuardConfig, project: AutoGuardConfig, explicit: ProjectExplicitFlags): AutoGuardConfig {
 	// Anti-weakening merge: project config may tighten security or add allow entries,
 	// and omitted fields keep the global setting untouched.
 	const outputMode = pickStricterOutputMode(base.review.outputMode, explicit.outputMode);
@@ -720,13 +728,30 @@ export function parseModelSpec(spec: string): FieldResult<{provider: string; mod
 	return {ok: true, value: {provider, model}};
 }
 
+async function resolveExistingPath(primaryPath: string, legacyPath: string): Promise<string> {
+	if (await exists(primaryPath)) {
+		return primaryPath;
+	}
+
+	if (await exists(legacyPath)) {
+		return legacyPath;
+	}
+
+	return primaryPath;
+}
+
+export async function loadResolvedGlobalConfig(env: NodeJS.ProcessEnv = process.env): Promise<ConfigResult> {
+	const filePath = await resolveExistingPath(getGlobalConfigPath(env), getLegacyGlobalConfigPath(env));
+	return loadConfigFromPath(filePath);
+}
+
 export async function loadEffectiveConfig(options: {
 	cwd: string;
 	isProjectTrusted: boolean;
 	globalPath?: string;
 	modelOverride?: string;
 }): Promise<EffectiveConfigResult> {
-	const globalFile = options.globalPath ?? getGlobalConfigPath();
+	const globalFile = options.globalPath ?? await resolveExistingPath(getGlobalConfigPath(), getLegacyGlobalConfigPath());
 	const globalResult = await loadConfigFromPath(globalFile);
 	if (!globalResult.ok) {
 		return globalResult;
@@ -734,7 +759,7 @@ export async function loadEffectiveConfig(options: {
 
 	let effective = globalResult.value;
 	let isProjectLoaded = false;
-	const projectFile = getProjectConfigPath(options.cwd);
+	const projectFile = await resolveExistingPath(getProjectConfigPath(options.cwd), getLegacyProjectConfigPath(options.cwd));
 
 	if (options.isProjectTrusted && (await exists(projectFile))) {
 		const projectResult = await loadProjectConfigFromPath(projectFile);
@@ -865,12 +890,12 @@ export async function appendProjectAllowRule(cwd: string, regexPattern: string):
 	}
 }
 
-async function loadConfigOrDefault(filePath: string): Promise<AgentReviewConfig> {
+async function loadConfigOrDefault(filePath: string): Promise<AutoGuardConfig> {
 	const current = await loadConfigFromPath(filePath);
 	return current.ok ? current.value : structuredClone(defaultConfig);
 }
 
-async function writeConfig(filePath: string, config: AgentReviewConfig): Promise<ConfigResult> {
+async function writeConfig(filePath: string, config: AutoGuardConfig): Promise<ConfigResult> {
 	try {
 		await mkdir(path.dirname(filePath), {recursive: true});
 		await writeFile(filePath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');

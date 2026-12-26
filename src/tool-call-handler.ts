@@ -10,7 +10,7 @@ import {
 	getGlobalConfigPath,
 	loadEffectiveConfig,
 	resolveAgentDir,
-	type AgentReviewConfig,
+	type AutoGuardConfig,
 } from './config.ts';
 import {checkDangerFloor} from './policy/danger-floor.ts';
 import {isSafeLocalRead} from './policy/safe-read.ts';
@@ -86,7 +86,7 @@ function formatDetail(label: string, toolName: string, rationale: string, cost: 
 
 function formatDenyReason(decision: InputReviewDecision): string {
 	const alternative = decision.saferAlternative === undefined ? '' : ` Safer alternative: ${decision.saferAlternative}.`;
-	return `Agent Review denied this tool call: ${decision.rationale}.${alternative} ${noWorkaroundGuidance}`;
+	return `Auto Guard denied this tool call: ${decision.rationale}.${alternative} ${noWorkaroundGuidance}`;
 }
 
 function writeAudit(state: RuntimeState, auditEnabled: boolean, entry: {
@@ -108,7 +108,7 @@ function blockEvent(
 	deps: Deps,
 	event: ToolCallEvent,
 	context: ExtensionContext,
-	config: AgentReviewConfig,
+	config: AutoGuardConfig,
 	spec: Omit<BlockSpec, 'toolName' | 'toolCallId' | 'parentToolCallId' | 'auditEnabled'>,
 ): ToolCallEventResult {
 	return blockAndRecord(deps, context, {
@@ -290,7 +290,7 @@ async function resolveEscalationOutcome(
 ): Promise<ToolCallEventResult | undefined> {
 	switch (outcome.action) {
 		case 'aborted': {
-			return {block: true, reason: 'Agent Review stopped because the turn was aborted.'};
+			return {block: true, reason: 'Auto Guard stopped because the turn was aborted.'};
 		}
 
 		case 'allow-once': {
@@ -336,7 +336,7 @@ async function handleAsk(
 	deps: Deps,
 	event: ToolCallEvent,
 	context: ExtensionContext,
-	config: AgentReviewConfig,
+	config: AutoGuardConfig,
 	info: {decision: InputReviewDecision; cost: number; stage: string; isProtectedPath: boolean},
 ): Promise<ToolCallEventResult | undefined> {
 	if (!context.hasUI) {
@@ -345,7 +345,7 @@ async function handleAsk(
 			verdict: 'deny',
 			summary: `Blocked (no UI): ${event.toolName}`,
 			rationale: info.decision.rationale,
-			reason: `Agent Review requires user approval for ${event.toolName}, but no interactive UI is available: ${info.decision.rationale}.`,
+			reason: `Auto Guard requires user approval for ${event.toolName}, but no interactive UI is available: ${info.decision.rationale}.`,
 			cost: info.cost,
 			saferAlternative: info.decision.saferAlternative,
 		});
@@ -366,7 +366,7 @@ async function handleAsk(
 	}, outcome);
 }
 
-function checkLayerZeroAndFloor(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AgentReviewConfig): PolicyOutcome {
+function checkLayerZeroAndFloor(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AutoGuardConfig): PolicyOutcome {
 	const call = {toolName: event.toolName, input: event.input, cwd: context.cwd};
 	const selfCheck = checkSelfProtection(call, {agentDir: resolveAgentDir()});
 	if (selfCheck.action === 'deny') {
@@ -377,7 +377,7 @@ function checkLayerZeroAndFloor(deps: Deps, event: ToolCallEvent, context: Exten
 				verdict: 'self-protect',
 				summary: `Self-protected: ${event.toolName}`,
 				rationale: selfCheck.reason,
-				reason: `Agent Review blocked this tool call: ${selfCheck.reason}`,
+				reason: `Auto Guard blocked this tool call: ${selfCheck.reason}`,
 				cost: 0,
 			}),
 		};
@@ -394,7 +394,7 @@ function checkLayerZeroAndFloor(deps: Deps, event: ToolCallEvent, context: Exten
 		return {
 			handled: true,
 			result: blockEvent(deps, event, context, config, {
-				stage: 'secret-gate', verdict: 'hard-deny', summary: `Hard-denied: ${event.toolName}`, rationale: gate.reason, reason: `Agent Review blocked this tool call: ${gate.reason}`, cost: 0,
+				stage: 'secret-gate', verdict: 'hard-deny', summary: `Hard-denied: ${event.toolName}`, rationale: gate.reason, reason: `Auto Guard blocked this tool call: ${gate.reason}`, cost: 0,
 			}),
 		};
 	}
@@ -409,7 +409,7 @@ function checkLayerZeroAndFloor(deps: Deps, event: ToolCallEvent, context: Exten
 					verdict: 'danger-floor',
 					summary: `Danger-floor denied: ${event.toolName}`,
 					rationale: floor.reason,
-					reason: `Agent Review blocked this tool call: ${floor.reason}`,
+					reason: `Auto Guard blocked this tool call: ${floor.reason}`,
 					cost: 0,
 				}),
 			};
@@ -419,7 +419,7 @@ function checkLayerZeroAndFloor(deps: Deps, event: ToolCallEvent, context: Exten
 	return {handled: false};
 }
 
-function checkAllowAndDenyRules(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AgentReviewConfig): PolicyOutcome {
+function checkAllowAndDenyRules(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AutoGuardConfig): PolicyOutcome {
 	const call = {toolName: event.toolName, input: event.input, cwd: context.cwd};
 	const compiled = compileRules(config.policy.allow, config.policy.deny);
 	if (!compiled.ok) {
@@ -430,7 +430,7 @@ function checkAllowAndDenyRules(deps: Deps, event: ToolCallEvent, context: Exten
 				verdict: 'failure',
 				summary: `Blocked (rules): ${event.toolName}`,
 				rationale: compiled.error,
-				reason: `Agent Review blocked this tool call: ${compiled.error}`,
+				reason: `Auto Guard blocked this tool call: ${compiled.error}`,
 				cost: 0,
 			}),
 		};
@@ -445,7 +445,7 @@ function checkAllowAndDenyRules(deps: Deps, event: ToolCallEvent, context: Exten
 				verdict: 'user-deny-rule',
 				summary: `Rule-denied: ${event.toolName}`,
 				rationale: `Matched policy.deny rule ${denyMatch.toString()}.`,
-				reason: `Agent Review denied this tool call: matched user deny rule ${denyMatch.toString()}.`,
+				reason: `Auto Guard denied this tool call: matched user deny rule ${denyMatch.toString()}.`,
 				cost: 0,
 			}),
 		};
@@ -477,7 +477,7 @@ function checkAllowAndDenyRules(deps: Deps, event: ToolCallEvent, context: Exten
 	return {handled: false};
 }
 
-async function checkUserPolicy(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AgentReviewConfig): Promise<PolicyOutcome> {
+async function checkUserPolicy(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AutoGuardConfig): Promise<PolicyOutcome> {
 	const call = {toolName: event.toolName, input: event.input, cwd: context.cwd};
 	const denyPathHit = checkDenyPaths(call, config.policy.denyPaths);
 	if (denyPathHit.matched) {
@@ -493,7 +493,7 @@ async function checkUserPolicy(deps: Deps, event: ToolCallEvent, context: Extens
 	return checkAllowAndDenyRules(deps, event, context, config);
 }
 
-function checkFastPaths(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AgentReviewConfig): boolean {
+function checkFastPaths(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AutoGuardConfig): boolean {
 	const call = {toolName: event.toolName, input: event.input, cwd: context.cwd};
 	if (isSafeLocalRead(call, {
 		allowExternalReadDirs: config.policy.allowExternalReadDirs,
@@ -519,7 +519,7 @@ async function handleLlmDecision(
 	deps: Deps,
 	event: ToolCallEvent,
 	context: ExtensionContext,
-	config: AgentReviewConfig,
+	config: AutoGuardConfig,
 	result: {decision: InputReviewDecision; cost: number},
 ): Promise<ToolCallEventResult | undefined> {
 	switch (result.decision.decision) {
@@ -556,7 +556,7 @@ async function handleLlmDecision(
 	}
 }
 
-async function runAutopilotPipeline(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AgentReviewConfig): Promise<ToolCallEventResult | undefined> {
+async function runAutopilotPipeline(deps: Deps, event: ToolCallEvent, context: ExtensionContext, config: AutoGuardConfig): Promise<ToolCallEventResult | undefined> {
 	const layerZero = checkLayerZeroAndFloor(deps, event, context, config);
 	if (layerZero.handled) {
 		return layerZero.result;
@@ -576,7 +576,7 @@ async function runAutopilotPipeline(deps: Deps, event: ToolCallEvent, context: E
 
 	if (!review.ok) {
 		if (review.aborted === true) {
-			return {block: true, reason: 'Agent Review stopped because the turn was aborted.'};
+			return {block: true, reason: 'Auto Guard stopped because the turn was aborted.'};
 		}
 
 		return blockEvent(deps, event, context, config, {
@@ -584,7 +584,7 @@ async function runAutopilotPipeline(deps: Deps, event: ToolCallEvent, context: E
 			verdict: 'failure',
 			summary: `Reviewer failed: ${event.toolName}`,
 			rationale: review.error,
-			reason: `Agent Review blocked this tool call because review failed: ${review.error}`,
+			reason: `Auto Guard blocked this tool call because review failed: ${review.error}`,
 			cost: review.cost,
 		});
 	}
@@ -606,7 +606,7 @@ export function createToolCallHandler(pi: ExtensionAPI, state: RuntimeState) {
 			modelOverride: state.modelOverride,
 		});
 		if (!configResult.ok) {
-			const reason = `Agent Review blocked this tool call: invalid config (${configResult.error}).`;
+			const reason = `Auto Guard blocked this tool call: invalid config (${configResult.error}).`;
 			recordReviewLog(pi, context, {kind: 'block', summary: `Blocked (config): ${event.toolName}`, detail: reason});
 			updateStatusBar(context, state);
 			return {block: true, reason};

@@ -1,7 +1,10 @@
 import process from 'node:process';
 import type {ExtensionAPI, ExtensionContext} from '@earendil-works/pi-coding-agent';
-import {createAgentReviewCommand} from './command.ts';
-import {defaultConfig, getGlobalConfigPath, loadConfigFromPath} from './config.ts';
+import {createAutoGuardCommand} from './command.ts';
+import {
+	defaultConfig,
+	loadResolvedGlobalConfig,
+} from './config.ts';
 import {DenialTracker} from './policy/denial-tracker.ts';
 import {createRuntimeState, resetSessionState, type RuntimeState} from './runtime-state.ts';
 import {createToolCallHandler} from './tool-call-handler.ts';
@@ -9,7 +12,7 @@ import {createToolResultHandler} from './tool-result-handler.ts';
 import {registerReviewLog, updateStatusBar} from './ui/review-log.ts';
 
 async function loadInitialConfig() {
-	const config = await loadConfigFromPath(getGlobalConfigPath());
+	const config = await loadResolvedGlobalConfig();
 	return config.ok ? config.value : defaultConfig;
 }
 
@@ -30,21 +33,21 @@ function applyCliFlags(pi: ExtensionAPI, state: RuntimeState): void {
 		getFlag?: (name: string) => boolean | string | undefined;
 	};
 	if (typeof host.getFlag === 'function') {
-		const enabled = host.getFlag('agent-review');
-		const disabled = host.getFlag('no-agent-review');
+		const enabled = host.getFlag('auto-guard');
+		const disabled = host.getFlag('no-auto-guard');
 		if (disabled === true) {
 			state.cliEnabledOverride = false;
 		} else if (enabled === true) {
 			state.cliEnabledOverride = true;
 		}
 
-		const modelFlag = host.getFlag('agent-review-model');
+		const modelFlag = host.getFlag('auto-guard-model');
 		if (typeof modelFlag === 'string' && modelFlag.trim() !== '') {
 			state.modelOverride = modelFlag.trim();
 		}
 	}
 
-	const envModel = process.env.PI_AGENT_REVIEW_MODEL;
+	const envModel = process.env.PI_AUTO_GUARD_MODEL ?? process.env.PI_AGENT_REVIEW_MODEL;
 	if (state.modelOverride === undefined && envModel !== undefined && envModel.trim() !== '') {
 		state.modelOverride = envModel.trim();
 	}
@@ -58,9 +61,9 @@ function registerFlags(pi: ExtensionAPI): void {
 		return;
 	}
 
-	host.registerFlag('agent-review', {type: 'boolean', description: 'Enable Agent Review permission autopilot for this session'});
-	host.registerFlag('no-agent-review', {type: 'boolean', description: 'Disable Agent Review permission autopilot for this session'});
-	host.registerFlag('agent-review-model', {type: 'string', description: 'Override Agent Review reviewer model (provider/model or current)'});
+	host.registerFlag('auto-guard', {type: 'boolean', description: 'Enable Auto Guard permission autopilot for this session'});
+	host.registerFlag('no-auto-guard', {type: 'boolean', description: 'Disable Auto Guard permission autopilot for this session'});
+	host.registerFlag('auto-guard-model', {type: 'string', description: 'Override Auto Guard reviewer model (provider/model or current)'});
 }
 
 function registerToggleShortcut(pi: ExtensionAPI, state: RuntimeState, shortcut: string): void {
@@ -72,7 +75,7 @@ function registerToggleShortcut(pi: ExtensionAPI, state: RuntimeState, shortcut:
 	}
 
 	host.registerShortcut(shortcut, {
-		description: 'Toggle Agent Review permission autopilot',
+		description: 'Toggle Auto Guard permission autopilot',
 		handler(ctx) {
 			state.isReviewEnabled = !state.isReviewEnabled;
 			updateStatusBar(ctx, state);
@@ -80,7 +83,7 @@ function registerToggleShortcut(pi: ExtensionAPI, state: RuntimeState, shortcut:
 	});
 }
 
-export default function agentReview(pi: ExtensionAPI): void {
+export default function autoGuard(pi: ExtensionAPI): void {
 	const state = createRuntimeState();
 	let isShortcutRegistered = false;
 	registerFlags(pi);
@@ -112,5 +115,5 @@ export default function agentReview(pi: ExtensionAPI): void {
 	registerReviewLog(pi);
 	pi.on('tool_call', createToolCallHandler(pi, state));
 	pi.on('tool_result', createToolResultHandler(pi, state));
-	pi.registerCommand('agent-review', createAgentReviewCommand(state));
+	pi.registerCommand('auto-guard', createAutoGuardCommand(state));
 }

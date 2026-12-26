@@ -85,7 +85,7 @@ function makeEvent(toolName = 'bash', input?: unknown, extra: Record<string, unk
 	} as unknown as ToolCallEvent;
 }
 
-function effectiveOk(config: ConfigModule.AgentReviewConfig = ConfigModule.defaultConfig) {
+function effectiveOk(config: ConfigModule.AutoGuardConfig = ConfigModule.defaultConfig) {
 	return {
 		ok: true as const,
 		value: config,

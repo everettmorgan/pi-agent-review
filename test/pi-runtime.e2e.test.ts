@@ -305,46 +305,46 @@ describe('pi runtime E2E', () => {
 		await Promise.all(dirsToRemove.map(async dir => rm(dir, {recursive: true, force: true})));
 	});
 
-	it('loads and handles /agent-review commands inside real pi --mode rpc', async () => {
+	it('loads and handles /auto-guard commands inside real pi --mode rpc', async () => {
 		const rpc = createRpcDriver();
 		cleanups.push(() => {
 			rpc.stop();
 		});
 
-		const initialStatus = await rpc.waitFor(msg => msg.method === 'setStatus' && msg.statusKey === 'agent-review');
-		expect(initialStatus.statusText).toBe('review on');
+		const initialStatus = await rpc.waitFor(msg => msg.method === 'setStatus' && msg.statusKey === 'auto-guard');
+		expect(initialStatus.statusText).toBe('guard on');
 
 		rpc.send({id: 'cmds', type: 'get_commands'});
 		const cmdsResponse = await rpc.waitFor(msg => msg.id === 'cmds');
 		const {commands} = cmdsResponse.data as {commands: Array<{name: string}>};
-		expect(commands.some(cmd => cmd.name === 'agent-review')).toBe(true);
+		expect(commands.some(cmd => cmd.name === 'auto-guard')).toBe(true);
 
 		const beforeStatus = rpc.messages.length;
-		rpc.send({id: 'status', type: 'prompt', message: '/agent-review status'});
+		rpc.send({id: 'status', type: 'prompt', message: '/auto-guard status'});
 		const statusNote = await rpc.waitFor(msg => msg.method === 'notify', beforeStatus);
 		expect(String(statusNote.message)).toContain('Enabled for session: true');
 		await rpc.waitFor(msg => msg.id === 'status');
 
 		const beforeOff = rpc.messages.length;
-		rpc.send({id: 'off', type: 'prompt', message: '/agent-review off'});
+		rpc.send({id: 'off', type: 'prompt', message: '/auto-guard off'});
 		const offStatus = await rpc.waitFor(msg => msg.method === 'setStatus', beforeOff);
-		expect(offStatus.statusText).toBe('review off');
+		expect(offStatus.statusText).toBe('guard off');
 		await rpc.waitFor(msg => msg.id === 'off');
 
 		const beforeOn = rpc.messages.length;
-		rpc.send({id: 'on', type: 'prompt', message: '/agent-review on'});
+		rpc.send({id: 'on', type: 'prompt', message: '/auto-guard on'});
 		const onStatus = await rpc.waitFor(msg => msg.method === 'setStatus', beforeOn);
-		expect(onStatus.statusText).toBe('review on');
+		expect(onStatus.statusText).toBe('guard on');
 		await rpc.waitFor(msg => msg.id === 'on');
 
 		const beforeDeny = rpc.messages.length;
-		rpc.send({id: 'deny', type: 'prompt', message: '/agent-review test read {"path":".env"}'});
+		rpc.send({id: 'deny', type: 'prompt', message: '/auto-guard test read {"path":".env"}'});
 		const denyNote = await rpc.waitFor(msg => msg.method === 'notify', beforeDeny);
 		expect(String(denyNote.message)).toContain('Hard-denied: read');
 		await rpc.waitFor(msg => msg.id === 'deny');
 
 		const beforeAllow = rpc.messages.length;
-		rpc.send({id: 'allow', type: 'prompt', message: '/agent-review test read {"path":"README.md"}'});
+		rpc.send({id: 'allow', type: 'prompt', message: '/auto-guard test read {"path":"README.md"}'});
 		const allowNote = await rpc.waitFor(msg => msg.method === 'notify', beforeAllow);
 		expect(String(allowNote.message)).toContain('Fast-allowed: read');
 		await rpc.waitFor(msg => msg.id === 'allow');
@@ -484,8 +484,8 @@ describe('pi runtime E2E', () => {
 	it('withholds secret leaks in error output (isError=true) and aborts the run', async () => {
 		const cwd = await makeTempDir('pi-e2e-err-cwd-');
 		const agentDir = await makeTempDir('pi-e2e-err-agent-');
-		await mkdir(path.join(agentDir, 'agent-review'), {recursive: true});
-		await writeFile(path.join(agentDir, 'agent-review', 'config.json'), JSON.stringify({review: {outputMode: 'all'}}));
+		await mkdir(path.join(agentDir, 'auto-guard'), {recursive: true});
+		await writeFile(path.join(agentDir, 'auto-guard', 'config.json'), JSON.stringify({review: {outputMode: 'all'}}));
 		const secret = 'sk-live-test-999';
 
 		const harness = await createRealPiHarness(cwd, agentDir, {
@@ -533,8 +533,8 @@ describe('pi runtime E2E', () => {
 	it('scans large (>20k chars) outputs across overlapping chunks and catches secrets in chunk 2', async () => {
 		const cwd = await makeTempDir('pi-e2e-chunk-cwd-');
 		const agentDir = await makeTempDir('pi-e2e-chunk-agent-');
-		await mkdir(path.join(agentDir, 'agent-review'), {recursive: true});
-		await writeFile(path.join(agentDir, 'agent-review', 'config.json'), JSON.stringify({review: {outputMode: 'all'}}));
+		await mkdir(path.join(agentDir, 'auto-guard'), {recursive: true});
+		await writeFile(path.join(agentDir, 'auto-guard', 'config.json'), JSON.stringify({review: {outputMode: 'all'}}));
 		const secret = 'CHUNK_TWO_SECRET_777';
 		const line = `${'a'.repeat(99)}\n`;
 		await writeFile(path.join(cwd, 'large.txt'), `${line.repeat(190)}${secret}\n${line.repeat(20)}`);

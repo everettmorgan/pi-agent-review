@@ -38,7 +38,7 @@ const maxAuditFiles = 20;
 
 export function getAuditDir(agentDir?: string): string {
 	const base = agentDir ?? path.dirname(path.dirname(getGlobalConfigPath()));
-	return path.join(base, 'agent-review', 'audit');
+	return path.join(base, 'auto-guard', 'audit');
 }
 
 function sanitizeSessionId(sessionId: string): string {

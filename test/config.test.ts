@@ -7,6 +7,7 @@ import {
 } from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
 import {
 	afterEach,
 	beforeEach,
@@ -18,9 +19,12 @@ import {
 	appendProjectAllowRule,
 	defaultConfig,
 	getGlobalConfigPath,
+	getLegacyGlobalConfigPath,
+	getLegacyProjectConfigPath,
 	getProjectConfigPath,
 	loadConfigFromPath,
 	loadEffectiveConfig,
+	loadResolvedGlobalConfig,
 	resolveAgentDir,
 	setReviewerModel,
 	setReviewScope,
@@ -31,7 +35,7 @@ describe('config', () => {
 	let filePath: string;
 
 	beforeEach(async () => {
-		dir = await mkdtemp(path.join(tmpdir(), 'pi-agent-review-config-'));
+		dir = await mkdtemp(path.join(tmpdir(), 'pi-auto-guard-config-'));
 		filePath = path.join(dir, 'config.json');
 	});
 
@@ -39,11 +43,12 @@ describe('config', () => {
 		await rm(dir, {recursive: true, force: true});
 	});
 
-	it('respects PI_CODING_AGENT_DIR when resolving global config path', () => {
+	it('respects PI_CODING_AGENT_DIR when resolving auto-guard and legacy global config paths', () => {
 		// eslint-disable-next-line @typescript-eslint/naming-convention
 		const env = {PI_CODING_AGENT_DIR: '/custom/pi-agent'};
 		expect(resolveAgentDir(env)).toBe('/custom/pi-agent');
-		expect(getGlobalConfigPath(env)).toBe(path.join('/custom/pi-agent', 'agent-review', 'config.json'));
+		expect(getGlobalConfigPath(env)).toBe(path.join('/custom/pi-agent', 'auto-guard', 'config.json'));
+		expect(getLegacyGlobalConfigPath(env)).toBe(path.join('/custom/pi-agent', 'agent-review', 'config.json'));
 	});
 
 	it('returns default config when file is missing', async () => {
@@ -313,6 +318,59 @@ describe('config', () => {
 				],
 			},
 		});
+	});
+
+	it('falls back read-only to legacy agent-review global and project configs and prefers auto-guard when present', async () => {
+		const agentDir = path.join(dir, 'agent');
+		const cwd = path.join(dir, 'repo-legacy');
+		// eslint-disable-next-line @typescript-eslint/naming-convention
+		const env = {PI_CODING_AGENT_DIR: agentDir};
+		const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		try {
+			const legacyGlobal = getLegacyGlobalConfigPath(env);
+			const legacyProject = getLegacyProjectConfigPath(cwd);
+			await mkdir(path.dirname(legacyGlobal), {recursive: true});
+			await mkdir(path.dirname(legacyProject), {recursive: true});
+			await writeFile(legacyGlobal, JSON.stringify({review: {outputMode: 'all'}}));
+			await writeFile(legacyProject, JSON.stringify({policy: {allow: ['^bash:pytest']}}));
+
+			const globalOnly = await loadResolvedGlobalConfig(env);
+			expect(globalOnly.ok).toBe(true);
+			if (globalOnly.ok) {
+				expect(globalOnly.value.review.outputMode).toBe('all');
+			}
+
+			const fromLegacy = await loadEffectiveConfig({cwd, isProjectTrusted: true});
+			expect(fromLegacy.ok).toBe(true);
+			if (fromLegacy.ok) {
+				expect(fromLegacy.sources.globalPath).toBe(legacyGlobal);
+				expect(fromLegacy.sources.projectPath).toBe(legacyProject);
+				expect(fromLegacy.value.review.outputMode).toBe('all');
+				expect(fromLegacy.value.policy.allow).toEqual(['^bash:pytest']);
+			}
+
+			const nextGlobal = getGlobalConfigPath(env);
+			const nextProject = getProjectConfigPath(cwd);
+			await mkdir(path.dirname(nextGlobal), {recursive: true});
+			await writeFile(nextGlobal, JSON.stringify({review: {outputMode: 'deterministic'}}));
+			await writeFile(nextProject, JSON.stringify({policy: {allow: ['^bash:vitest']}}));
+
+			const fromNext = await loadEffectiveConfig({cwd, isProjectTrusted: true});
+			expect(fromNext.ok).toBe(true);
+			if (fromNext.ok) {
+				expect(fromNext.sources.globalPath).toBe(nextGlobal);
+				expect(fromNext.sources.projectPath).toBe(nextProject);
+				expect(fromNext.value.review.outputMode).toBe('deterministic');
+				expect(fromNext.value.policy.allow).toEqual(['^bash:vitest']);
+			}
+		} finally {
+			if (originalAgentDir === undefined) {
+				delete process.env.PI_CODING_AGENT_DIR;
+			} else {
+				process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+			}
+		}
 	});
 
 	it('rejects invalid reviewer model specs', async () => {

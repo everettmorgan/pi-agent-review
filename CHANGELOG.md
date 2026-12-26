@@ -1,6 +1,16 @@
 # Changelog
 
-All notable changes to `pi-agent-review` are documented here.
+All notable changes to `pi-auto-guard` (formerly `pi-agent-review`) are documented here.
+
+## [0.5.0] - 2026-12-26
+
+### Changed
+- **Renamed package from `pi-agent-review` to `pi-auto-guard`** to eliminate code-review naming confusion and improve discoverability for Pi auto-mode / permission-guard searches.
+- Renamed slash command (`/auto-guard`), CLI flags (`--auto-guard`, `--no-auto-guard`, `--auto-guard-model`), env var (`PI_AUTO_GUARD_MODEL`), status bar (`guard on`/`off`), log entry type (`auto-guard-log`), config paths (`<agentDir>/auto-guard/config.json`, `.pi/auto-guard.json`), audit dir (`<agentDir>/auto-guard/audit/`), and reviewer session ID (`auto-guard:default`).
+- **Seamless migration:** existing `<agentDir>/agent-review/config.json`, `.pi/agent-review.json`, and `PI_AGENT_REVIEW_MODEL` continue to load read-only when the new `auto-guard` equivalents are absent; writes always target `auto-guard`.
+- Layer 0 self-protection guards both `auto-guard` and legacy `agent-review` config paths.
+- Reworked `README.md` (install command above the fold, outcome-driven bullets, fair comparison table giving `pi-verdict` accurate credit, removed low-count downloads badge) and re-rendered `media/demo.png` for `pi-auto-guard v0.5.0`.
+- Resolved all remaining transitive `devDependency` security advisories via lockfile overrides (`npm audit`: 0 vulnerabilities).
 
 ## [0.4.0] - 2026-12-26
 

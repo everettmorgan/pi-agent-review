@@ -6,7 +6,7 @@ import {
 	it,
 	vi,
 } from 'vitest';
-import {defaultConfig, type AgentReviewConfig} from '../src/config.ts';
+import {defaultConfig, type AutoGuardConfig} from '../src/config.ts';
 import type {ReviewerContext} from '../src/review/model-call.ts';
 import {outputChunkOverlap, outputChunkSize, reviewToolOutput} from '../src/review/output-reviewer.ts';
 
@@ -151,7 +151,7 @@ describe('reviewToolOutput', () => {
 	});
 
 	it('fails closed when chunk count exceeds maxOutputChunks', async () => {
-		const config: AgentReviewConfig = {
+		const config: AutoGuardConfig = {
 			...defaultConfig,
 			review: {...defaultConfig.review, maxOutputChunks: 2},
 		};

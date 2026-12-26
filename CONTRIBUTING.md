@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve `pi-agent-review`!
+Thanks for helping improve `pi-auto-guard`!
 
 ## Setup
 
@@ -8,7 +8,7 @@ Thanks for helping improve `pi-agent-review`!
 npm install
 ```
 
-`pi-agent-review` keeps `@earendil-works/*` and `typebox` as `peerDependencies` (installed locally as `devDependencies` for tests/typecheck) so the published package only ships `safe-stable-stringify` at runtime.
+`pi-auto-guard` keeps `@earendil-works/*` and `typebox` as `peerDependencies` (installed locally as `devDependencies` for tests/typecheck) so the published package only ships `safe-stable-stringify` at runtime.
 
 ## Checks
 
@@ -44,11 +44,11 @@ npm pack --dry-run
 
 Bump `version` in `package.json`, update `CHANGELOG.md`, tag `vX.Y.Z` on `main`, push the tag, and publish a GitHub release. Publishing a release runs `.github/workflows/publish.yml`, which stages the release on npm via npm Trusted Publishing (OIDC) with provenance for manual 2FA approval (`npm stage approve` or the npmjs.com Staged Packages tab).
 
-The npm package carries the `pi-package` keyword, so it is auto-discovered on [pi.dev/packages/pi-agent-review](https://pi.dev/packages/pi-agent-review).
+The npm package carries the `pi-package` keyword, so it is auto-discovered on [pi.dev/packages/pi-auto-guard](https://pi.dev/packages/pi-auto-guard).
 
 Install a release with either:
 
 ```bash
-pi install npm:pi-agent-review@X.Y.Z
+pi install npm:pi-auto-guard@X.Y.Z
 pi install git:github.com/everettmorgan/pi-agent-review@vX.Y.Z
 ```
