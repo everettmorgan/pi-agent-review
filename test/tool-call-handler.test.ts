@@ -1,3 +1,4 @@
+import process from 'node:process';
 import type {ExtensionAPI, ExtensionContext, ToolCallEvent} from '@earendil-works/pi-coding-agent';
 import {
 	beforeEach,
@@ -6,168 +7,213 @@ import {
 	it,
 	vi,
 } from 'vitest';
-import {ApprovalLedger, approvalTtlMs} from '../src/approval/approval-ledger.ts';
-import {approvalToolName} from '../src/approval/approval-tool.ts';
-import type {ReviewRequest} from '../src/review/normalize-tool-call.ts';
-import type * as RunReview from '../src/review/run-review.ts';
+import * as ConfigModule from '../src/config.ts';
+import type * as InputReviewer from '../src/review/input-reviewer.ts';
 import {createRuntimeState} from '../src/runtime-state.ts';
 import {createToolCallHandler} from '../src/tool-call-handler.ts';
 
-const {performReviewMock} = vi.hoisted(() => ({performReviewMock: vi.fn()}));
+const {reviewToolCallMock, loadConfigMock} = vi.hoisted(() => ({
+	reviewToolCallMock: vi.fn(),
+	loadConfigMock: vi.fn(),
+}));
 
-vi.mock('../src/review/run-review.ts', async importOriginal => ({
-	...(await importOriginal<typeof RunReview>()),
-	performReview: performReviewMock,
+vi.mock('../src/review/input-reviewer.ts', async importOriginal => ({
+	...(await importOriginal<typeof InputReviewer>()),
+	reviewToolCall: reviewToolCallMock,
+}));
+
+vi.mock('../src/config.ts', async importOriginal => ({
+	...(await importOriginal<typeof ConfigModule>()),
+	loadConfigFromPath: loadConfigMock,
 }));
 
 function makePi() {
+	const sendMessage = vi.fn();
 	const appendEntry = vi.fn();
-	return {pi: {appendEntry} as unknown as ExtensionAPI, appendEntry};
+	return {
+		pi: {sendMessage, appendEntry} as unknown as ExtensionAPI,
+		sendMessage,
+		appendEntry,
+	};
 }
 
-function makeContext() {
-	const notify = vi.fn();
+function makeContext(overrides: {hasUI?: boolean; selectChoice?: string | undefined; aborted?: boolean} = {}) {
+	const select = vi.fn().mockResolvedValue(overrides.selectChoice);
+	const setStatus = vi.fn();
+	const abort = vi.fn();
+	const controller = new AbortController();
+	if (overrides.aborted === true) {
+		controller.abort();
+	}
+
 	const context = {
-		cwd: '/repo',
+		cwd: process.cwd(),
 		// eslint-disable-next-line @typescript-eslint/naming-convention
-		hasUI: true,
-		ui: {notify, confirm: vi.fn()},
+		hasUI: overrides.hasUI ?? true,
+		signal: controller.signal,
+		abort,
+		ui: {select, setStatus, notify: vi.fn()},
 		sessionManager: {getBranch: () => []},
 	} as unknown as ExtensionContext;
-	return {context, notify};
+	return {
+		context, select, setStatus, abort,
+	};
 }
 
 function makeEvent(toolName = 'bash', input?: unknown): ToolCallEvent {
 	return {toolName, input: input ?? {command: 'npm test'}} as unknown as ToolCallEvent;
 }
 
-function grant(ledger: ApprovalLedger, event: ToolCallEvent, nonce = 'test-nonce'): void {
-	ledger.record({
-		nonce, toolName: event.toolName, approvedAction: `Tool: ${event.toolName}`, expiresAt: Date.now() + approvalTtlMs,
-	});
-}
-
-function isPending(ledger: ApprovalLedger, toolName: string): boolean {
-	return ledger.findPendingForTool(toolName, Date.now()) !== undefined;
-}
-
 describe('createToolCallHandler', () => {
 	beforeEach(() => {
-		performReviewMock.mockReset();
+		reviewToolCallMock.mockReset();
+		loadConfigMock.mockReset();
+		loadConfigMock.mockResolvedValue({ok: true, value: ConfigModule.defaultConfig});
 	});
 
-	it('skips review when disabled for the session', async () => {
+	it('skips review when disabled or when input stage is off', async () => {
 		const state = createRuntimeState();
-		state.reviewState = {isReviewEnabled: false};
-		const handler = createToolCallHandler(makePi().pi, state, new ApprovalLedger());
+		state.isReviewEnabled = false;
+		const handler = createToolCallHandler(makePi().pi, state);
 
-		const result = await handler(makeEvent(), makeContext().context);
+		expect(await handler(makeEvent(), makeContext().context)).toBeUndefined();
+		expect(reviewToolCallMock).not.toHaveBeenCalled();
 
-		expect(result).toBeUndefined();
-		expect(performReviewMock).not.toHaveBeenCalled();
+		state.isReviewEnabled = true;
+		loadConfigMock.mockResolvedValue({
+			ok: true,
+			value: {...ConfigModule.defaultConfig, review: {...ConfigModule.defaultConfig.review, input: false}},
+		});
+		expect(await handler(makeEvent(), makeContext().context)).toBeUndefined();
+		expect(reviewToolCallMock).not.toHaveBeenCalled();
 	});
 
-	it('skips review for the approval-request tool itself', async () => {
-		const state = createRuntimeState();
-		const handler = createToolCallHandler(makePi().pi, state, new ApprovalLedger());
+	it('blocks on invalid config and short-circuits when circuit breaker is tripped', async () => {
+		const state = createRuntimeState({consecutiveDenialLimit: 1, rollingDenialLimit: 5});
+		loadConfigMock.mockResolvedValueOnce({ok: false, error: 'bad json'});
+		const handler = createToolCallHandler(makePi().pi, state);
 
-		const result = await handler(makeEvent(approvalToolName, {toolName: 'bash', input: {}, reason: 'x'}), makeContext().context);
+		const badConfig = await handler(makeEvent(), makeContext().context);
+		expect(badConfig?.block).toBe(true);
+		expect(badConfig?.reason).toContain('invalid config');
 
-		expect(result).toBeUndefined();
-		expect(performReviewMock).not.toHaveBeenCalled();
+		state.tracker.recordDenied();
+		const tripped = await handler(makeEvent('read', {path: 'README.md'}), makeContext().context);
+		expect(tripped?.block).toBe(true);
+		expect(tripped?.reason).toContain('circuit breaker');
+		expect(reviewToolCallMock).not.toHaveBeenCalled();
 	});
 
-	it('hard-denies secret paths without calling the reviewer', async () => {
+	it('enforces secret gate before session allowlist and fast-allow', async () => {
 		const state = createRuntimeState();
-		const handler = createToolCallHandler(makePi().pi, state, new ApprovalLedger());
+		state.allowlist.add({
+			kind: 'tool-dir', toolName: 'read', directory: process.cwd(), label: 'read in repo',
+		});
+		const handler = createToolCallHandler(makePi().pi, state);
 
 		const result = await handler(makeEvent('read', {path: '.env'}), makeContext().context);
-
-		expect(result).toEqual({block: true, reason: expect.stringContaining('secret') as string});
-		expect(performReviewMock).not.toHaveBeenCalled();
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain('secret');
+		expect(reviewToolCallMock).not.toHaveBeenCalled();
 	});
 
-	it('allows a reviewer-approved call, records the decision, and logs it', async () => {
-		performReviewMock.mockResolvedValue({ok: true, value: {decision: 'approve', rationale: 'safe'}, cost: 0.01});
+	it('fast-allows workspace-local reads and session allowlist matches silently', async () => {
 		const state = createRuntimeState();
 		const {pi, appendEntry} = makePi();
-		const handler = createToolCallHandler(pi, state, new ApprovalLedger());
+		const handler = createToolCallHandler(pi, state);
 
-		const result = await handler(makeEvent(), makeContext().context);
+		expect(await handler(makeEvent('read', {path: 'README.md'}), makeContext().context)).toBeUndefined();
+		expect(state.lastInputReview?.verdict).toBe('fast-allow');
+		expect(appendEntry).not.toHaveBeenCalled();
 
-		expect(result).toBeUndefined();
-		expect(state.lastDecision).toMatchObject({decision: 'approve', toolName: 'bash'});
-		const logged = appendEntry.mock.calls.find(([type]) => type === 'agent-review-log');
-		expect((logged?.[1] as {message: string} | undefined)?.message).toContain('Approved: bash');
+		state.allowlist.add({
+			kind: 'bash-prefix', cwd: process.cwd(), prefix: 'npm test', label: 'npm test *',
+		});
+		expect(await handler(makeEvent('bash', {command: 'npm test -- --run'}), makeContext().context)).toBeUndefined();
+		expect(state.lastInputReview?.verdict).toBe('session-allow');
+		expect(appendEntry).not.toHaveBeenCalled();
+		expect(reviewToolCallMock).not.toHaveBeenCalled();
 	});
 
-	it('blocks a reviewer-denied call with request_user_approval guidance', async () => {
-		performReviewMock.mockResolvedValue({ok: true, value: {decision: 'deny', rationale: 'risky'}, cost: 0.01});
+	it('escalates ask verdicts inline for allow-once, allow-session, and deny', async () => {
+		reviewToolCallMock.mockResolvedValue({
+			ok: true,
+			value: {decision: 'ask', rationale: 'Runs test script.'},
+			cost: 0.005,
+		});
 		const state = createRuntimeState();
-		const handler = createToolCallHandler(makePi().pi, state, new ApprovalLedger());
+		const handler = createToolCallHandler(makePi().pi, state);
 
-		const result = await handler(makeEvent(), makeContext().context);
+		const onceContext = makeContext({selectChoice: 'Allow once'});
+		expect(await handler(makeEvent(), onceContext.context)).toBeUndefined();
+		expect(state.lastInputReview?.verdict).toBe('user-allow');
+		expect(state.allowlist.list()).toHaveLength(0);
 
-		expect(result).toMatchObject({block: true});
-		expect(result?.reason).toContain('request_user_approval');
-		expect(state.lastDecision).toMatchObject({decision: 'deny'});
+		const sessionContext = makeContext({selectChoice: 'Allow for session: npm test *'});
+		expect(await handler(makeEvent(), sessionContext.context)).toBeUndefined();
+		expect(state.lastInputReview?.verdict).toBe('user-allow-session');
+		expect(state.allowlist.list()).toHaveLength(1);
+
+		const denyContext = makeContext({selectChoice: 'Deny'});
+		const denied = await handler(makeEvent('bash', {command: 'git push'}), denyContext.context);
+		expect(denied?.block).toBe(true);
+		expect(denied?.reason).toContain('User declined');
 	});
 
-	it('consumes a ledger approval and passes it to the reviewer', async () => {
-		performReviewMock.mockResolvedValue({ok: true, value: {decision: 'approve', rationale: 'user approved'}, cost: 0});
+	it('fails closed on ask without UI and does not count aborted reviews as denials', async () => {
+		reviewToolCallMock.mockResolvedValueOnce({
+			ok: true,
+			value: {decision: 'ask', rationale: 'Needs confirmation.'},
+			cost: 0.001,
+		});
 		const state = createRuntimeState();
-		const ledger = new ApprovalLedger();
-		const {pi, appendEntry} = makePi();
-		const event = makeEvent();
-		grant(ledger, event, 'nonce-1');
-		const handler = createToolCallHandler(pi, state, ledger);
+		const handler = createToolCallHandler(makePi().pi, state);
 
-		await handler(event, makeContext().context);
+		// eslint-disable-next-line @typescript-eslint/naming-convention
+		const headless = await handler(makeEvent(), makeContext({hasUI: false}).context);
+		expect(headless?.block).toBe(true);
+		expect(headless?.reason).toContain('no interactive UI');
+		expect(state.tracker.snapshot().consecutiveDenials).toBe(1);
 
-		const request = performReviewMock.mock.calls[0]?.[2] as ReviewRequest;
-		expect(request.approval).toEqual({status: 'approved_by_user', approvedAction: 'Tool: bash'});
-		expect(appendEntry).toHaveBeenCalledWith('agent-review-consumption', {nonce: 'nonce-1'});
-		expect(isPending(ledger, 'bash')).toBe(false);
+		reviewToolCallMock.mockResolvedValueOnce({
+			ok: false, error: 'Review aborted.', cost: 0, aborted: true,
+		});
+		const aborted = await handler(makeEvent(), makeContext({aborted: true}).context);
+		expect(aborted?.block).toBe(true);
+		expect(state.tracker.snapshot().consecutiveDenials).toBe(1);
 	});
 
-	it('blocks on reviewer failure', async () => {
-		performReviewMock.mockResolvedValue({ok: false, error: 'timeout', cost: 0});
-		const state = createRuntimeState();
-		const handler = createToolCallHandler(makePi().pi, state, new ApprovalLedger());
+	it('aborts the turn when consecutive denials trip the circuit breaker', async () => {
+		reviewToolCallMock.mockResolvedValue({
+			ok: true,
+			value: {decision: 'deny', rationale: 'Injection detected.'},
+			cost: 0.002,
+		});
+		loadConfigMock.mockResolvedValue({
+			ok: true,
+			value: {...ConfigModule.defaultConfig, review: {...ConfigModule.defaultConfig.review, consecutiveDenialLimit: 2}},
+		});
+		const state = createRuntimeState({consecutiveDenialLimit: 2, rollingDenialLimit: 10});
+		const handler = createToolCallHandler(makePi().pi, state);
 
-		const result = await handler(makeEvent(), makeContext().context);
+		const firstContext = makeContext();
+		const first = await handler(makeEvent(), firstContext.context);
+		expect(first?.block).toBe(true);
+		expect(first?.reason).not.toContain('request_user_approval');
+		expect(firstContext.abort).not.toHaveBeenCalled();
 
-		expect(result).toMatchObject({block: true});
-		expect(result?.reason).toContain('reviewer approval failed');
-		expect(state.lastDecision).toMatchObject({decision: 'failure'});
-	});
+		const secondContext = makeContext();
+		const second = await handler(makeEvent(), secondContext.context);
+		expect(second?.block).toBe(true);
+		expect(second?.reason).toContain('circuit breaker tripped');
+		expect(secondContext.abort).not.toHaveBeenCalled();
 
-	it('does not burn a one-shot approval when the reviewer fails transiently', async () => {
-		performReviewMock.mockResolvedValue({ok: false, error: 'timeout', cost: 0});
-		const state = createRuntimeState();
-		const ledger = new ApprovalLedger();
-		const {pi, appendEntry} = makePi();
-		const event = makeEvent();
-		grant(ledger, event);
-		const handler = createToolCallHandler(pi, state, ledger);
-
-		await handler(event, makeContext().context);
-
-		// Approval survives so the agent can retry without re-prompting the user.
-		expect(isPending(ledger, 'bash')).toBe(true);
-		expect(appendEntry).not.toHaveBeenCalledWith('agent-review-consumption', expect.anything());
-	});
-
-	it('does not burn a one-shot approval when the reviewer denies', async () => {
-		performReviewMock.mockResolvedValue({ok: true, value: {decision: 'deny', rationale: 'still risky'}, cost: 0});
-		const state = createRuntimeState();
-		const ledger = new ApprovalLedger();
-		const event = makeEvent();
-		grant(ledger, event);
-		const handler = createToolCallHandler(makePi().pi, state, ledger);
-
-		await handler(event, makeContext().context);
-
-		expect(isPending(ledger, 'bash')).toBe(true);
+		reviewToolCallMock.mockClear();
+		const thirdContext = makeContext();
+		const third = await handler(makeEvent('read', {path: 'README.md'}), thirdContext.context);
+		expect(third?.block).toBe(true);
+		expect(third?.reason).toContain('circuit breaker tripped');
+		expect(thirdContext.abort).toHaveBeenCalledOnce();
+		expect(reviewToolCallMock).not.toHaveBeenCalled();
 	});
 });

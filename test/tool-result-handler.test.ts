@@ -6,129 +6,146 @@ import {
 	it,
 	vi,
 } from 'vitest';
-import type * as Config from '../src/config.ts';
-import {reviewLogEntryType} from '../src/review-log.ts';
+import * as ConfigModule from '../src/config.ts';
+import type * as OutputReviewer from '../src/review/output-reviewer.ts';
 import {createRuntimeState} from '../src/runtime-state.ts';
 import {createToolResultHandler} from '../src/tool-result-handler.ts';
 
-const {reviewOutputMock, loadConfigMock} = vi.hoisted(() => ({
-	reviewOutputMock: vi.fn(),
+const {reviewToolOutputMock, loadConfigMock} = vi.hoisted(() => ({
+	reviewToolOutputMock: vi.fn(),
 	loadConfigMock: vi.fn(),
 }));
 
-vi.mock('../src/review/output-reviewer.ts', () => ({reviewOutput: reviewOutputMock}));
+vi.mock('../src/review/output-reviewer.ts', async importOriginal => ({
+	...(await importOriginal<typeof OutputReviewer>()),
+	reviewToolOutput: reviewToolOutputMock,
+}));
+
 vi.mock('../src/config.ts', async importOriginal => ({
-	...(await importOriginal<typeof Config>()),
+	...(await importOriginal<typeof ConfigModule>()),
 	loadConfigFromPath: loadConfigMock,
 }));
 
 function makePi() {
+	const sendMessage = vi.fn();
 	const appendEntry = vi.fn();
-	return {pi: {appendEntry} as unknown as ExtensionAPI, appendEntry};
+	return {
+		pi: {sendMessage, appendEntry} as unknown as ExtensionAPI,
+		sendMessage,
+		appendEntry,
+	};
 }
 
 function makeContext() {
 	const abort = vi.fn();
-	const context = {
-		cwd: '/repo',
-		abort,
-		sessionManager: {getBranch: () => []},
-	} as unknown as ExtensionContext;
-	return {context, abort};
-}
-
-function lastLog(appendEntry: ReturnType<typeof vi.fn>): string | undefined {
-	const call = appendEntry.mock.calls.find(([type]) => type === reviewLogEntryType);
-	return (call?.[1] as {message: string} | undefined)?.message;
-}
-
-function makeEvent(text: string, overrides: Partial<ToolResultEvent> = {}): ToolResultEvent {
+	const setStatus = vi.fn();
+	const notify = vi.fn();
 	return {
-		toolName: 'read',
+		context: {
+			// eslint-disable-next-line @typescript-eslint/naming-convention
+			hasUI: true,
+			abort,
+			ui: {setStatus, notify},
+		} as unknown as ExtensionContext,
+		abort,
+		setStatus,
+		notify,
+	};
+}
+
+function makeEvent(overrides: Record<string, unknown> = {}): ToolResultEvent {
+	return {
+		toolName: 'bash',
+		content: [{type: 'text', text: 'output text'}],
 		isError: false,
-		content: [{type: 'text', text}],
+		details: {raw: 'secret'},
 		...overrides,
 	} as unknown as ToolResultEvent;
 }
 
 describe('createToolResultHandler', () => {
 	beforeEach(() => {
-		reviewOutputMock.mockReset();
+		reviewToolOutputMock.mockReset();
 		loadConfigMock.mockReset();
-		loadConfigMock.mockResolvedValue({ok: true, value: {reviewer: {}, review: {reviewOutput: true}}});
+		loadConfigMock.mockResolvedValue({ok: true, value: ConfigModule.defaultConfig});
 	});
 
-	it('passes clean output through, records the assessment, and logs it', async () => {
-		reviewOutputMock.mockResolvedValue({ok: true, value: {containsSensitive: false, rationale: 'no secrets', categories: []}, cost: 0.01});
+	it('reviews isError results and forwards structuredContent', async () => {
+		reviewToolOutputMock.mockResolvedValue({
+			ok: true,
+			value: {containsSensitive: false, rationale: 'Safe error.', categories: []},
+			cost: 0.001,
+			chunksReviewed: 1,
+		});
 		const state = createRuntimeState();
 		const {pi, appendEntry} = makePi();
-		const {context, abort} = makeContext();
+		const handler = createToolResultHandler(pi, state);
 
-		const result = await createToolResultHandler(pi, state)(makeEvent('ordinary file contents'), context);
-
+		const result = await handler(makeEvent({isError: true, structuredContent: {ok: false}}), makeContext().context);
 		expect(result).toBeUndefined();
-		expect(abort).not.toHaveBeenCalled();
-		expect(state.sessionCost).toBe(0.01);
-		expect(state.lastOutputReview).toMatchObject({toolName: 'read', containsSensitive: false, rationale: 'no secrets'});
-		expect(lastLog(appendEntry)).toContain('Output review — cleared read');
+		expect(reviewToolOutputMock).toHaveBeenCalledWith(
+			expect.anything(),
+			ConfigModule.defaultConfig,
+			expect.objectContaining({isError: true, structuredContent: {ok: false}}),
+		);
+		expect(appendEntry).not.toHaveBeenCalled();
 	});
 
-	it('blocks, logs, and stops when a leak is detected', async () => {
-		reviewOutputMock.mockResolvedValue({ok: true, value: {containsSensitive: true, rationale: 'AWS secret key present.', categories: ['aws-key']}, cost: 0.02});
+	it('blocks, aborts, and clears details and structuredContent on sensitive leaks', async () => {
+		reviewToolOutputMock.mockResolvedValue({
+			ok: true,
+			value: {containsSensitive: true, rationale: 'Private key found.', categories: ['private-key']},
+			cost: 0.003,
+			chunksReviewed: 2,
+		});
 		const state = createRuntimeState();
-		const {pi, appendEntry} = makePi();
-		const {context, abort} = makeContext();
+		const {pi, appendEntry, sendMessage} = makePi();
+		const {context, abort, notify} = makeContext();
+		const handler = createToolResultHandler(pi, state);
 
-		const result = await createToolResultHandler(pi, state)(makeEvent('AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIexamplekey'), context);
-
-		expect(result?.isError).toBe(true);
-		expect(result?.content[0].text).toContain('sensitive information');
+		const result = await handler(makeEvent({structuredContent: {key: 'PEM'}}), context);
 		expect(abort).toHaveBeenCalledOnce();
-		expect(lastLog(appendEntry)).toContain('aws-key');
-		expect(state.lastOutputReview).toMatchObject({containsSensitive: true, categories: ['aws-key']});
+		expect(result).toMatchObject({isError: true, details: {}});
+		expect(result?.content[0]?.text).toContain('private-key');
+		expect(state.lastOutputReview?.chunksReviewed).toBe(2);
+		expect(appendEntry).toHaveBeenCalledOnce();
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining('Output blocked: bash'), 'warning');
+		expect(sendMessage).not.toHaveBeenCalled();
 	});
 
-	it('withholds output and does not stop the turn when the reviewer fails', async () => {
-		reviewOutputMock.mockResolvedValue({ok: false, error: 'timeout', cost: 0});
+	it('fails closed on invalid config or reviewer error', async () => {
+		const state = createRuntimeState();
+		const handler = createToolResultHandler(makePi().pi, state);
+
+		loadConfigMock.mockResolvedValueOnce({ok: false, error: 'corrupt'});
+		const badConfig = await handler(makeEvent(), makeContext().context);
+		expect(badConfig).toMatchObject({isError: true, details: {}});
+
+		reviewToolOutputMock.mockResolvedValueOnce({
+			ok: false, error: 'timeout', cost: 0, chunksReviewed: 1,
+		});
+		const failed = await handler(makeEvent(), makeContext().context);
+		expect(failed).toMatchObject({isError: true, details: {}});
+	});
+
+	it('withholds quietly on parent abort and skips empty outputs', async () => {
 		const state = createRuntimeState();
 		const {pi, appendEntry} = makePi();
-		const {context, abort} = makeContext();
+		const {context, notify} = makeContext();
+		const handler = createToolResultHandler(pi, state);
 
-		const result = await createToolResultHandler(pi, state)(makeEvent('some output'), context);
+		reviewToolOutputMock.mockResolvedValueOnce({
+			ok: false, error: 'Output review aborted.', cost: 0, chunksReviewed: 0, aborted: true,
+		});
+		const aborted = await handler(makeEvent(), context);
+		expect(aborted?.isError).toBe(true);
+		expect(appendEntry).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
 
-		expect(result?.isError).toBe(true);
-		expect(result?.content[0].text).toContain('withheld');
-		expect(abort).not.toHaveBeenCalled();
-		expect(lastLog(appendEntry)).toContain('could not inspect');
-	});
-
-	it('skips review when output review is turned off in config', async () => {
-		loadConfigMock.mockResolvedValue({ok: true, value: {reviewer: {}, review: {reviewOutput: false}}});
-		const state = createRuntimeState();
-
-		const result = await createToolResultHandler(makePi().pi, state)(makeEvent('anything'), makeContext().context);
-
-		expect(result).toBeUndefined();
-		expect(reviewOutputMock).not.toHaveBeenCalled();
-	});
-
-	it('skips review when the session has review disabled', async () => {
-		const state = createRuntimeState();
-		state.reviewState = {isReviewEnabled: false};
-
-		const result = await createToolResultHandler(makePi().pi, state)(makeEvent('anything'), makeContext().context);
-
-		expect(result).toBeUndefined();
-		expect(reviewOutputMock).not.toHaveBeenCalled();
-	});
-
-	it('skips error results and empty output', async () => {
-		const state = createRuntimeState();
-		const {pi} = makePi();
-
-		await createToolResultHandler(pi, state)(makeEvent('boom', {isError: true}), makeContext().context);
-		await createToolResultHandler(pi, state)(makeEvent(' '.repeat(3)), makeContext().context);
-
-		expect(reviewOutputMock).not.toHaveBeenCalled();
+		reviewToolOutputMock.mockResolvedValueOnce({
+			ok: true, value: {containsSensitive: false, rationale: 'Empty output.', categories: []}, cost: 0, chunksReviewed: 0,
+		});
+		expect(await handler(makeEvent({content: []}), context)).toBeUndefined();
+		expect(state.tally.allowed).toBe(0);
 	});
 });
