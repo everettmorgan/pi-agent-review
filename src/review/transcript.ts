@@ -1,14 +1,13 @@
-import {extractText, unwrapMessage} from '../shared/branch-messages.ts';
-import {neutralizeFence, truncateText} from './normalize-tool-call.ts';
+import {extractMessageText, unwrapMessage} from '../shared/messages.ts';
+import {keepTail, neutralizeFences} from './payload.ts';
 
 export type TranscriptOptions = {
-	maxEntries: number;
-	maxChars: number;
+	maxEntries?: number;
+	maxChars?: number;
 };
 
-type SessionManagerLike = {
-	getBranch(): unknown[];
-};
+const defaultMaxEntries = 30;
+const defaultMaxChars = 20_000;
 
 function formatEntry(entry: unknown): string | undefined {
 	const message = unwrapMessage(entry);
@@ -16,7 +15,7 @@ function formatEntry(entry: unknown): string | undefined {
 		return undefined;
 	}
 
-	const text = extractText(message.content, {includeToolCalls: true});
+	const text = extractMessageText(message.content, {includeToolCalls: true});
 	if (text.trim() === '') {
 		return undefined;
 	}
@@ -24,12 +23,14 @@ function formatEntry(entry: unknown): string | undefined {
 	return `${message.role}: ${text}`;
 }
 
-export function compactTranscript(sessionManager: SessionManagerLike, options: TranscriptOptions): string {
-	const branch = sessionManager.getBranch();
-	const formatted = branch
-		.slice(-options.maxEntries)
+export function compactTranscript(branch: readonly unknown[], options: TranscriptOptions = {}): string {
+	const maxEntries = options.maxEntries ?? defaultMaxEntries;
+	const maxChars = options.maxChars ?? defaultMaxChars;
+
+	const lines = branch
 		.map(entry => formatEntry(entry))
-		.filter((entry): entry is string => entry !== undefined)
-		.join('\n\n');
-	return neutralizeFence(truncateText(formatted, options.maxChars));
+		.filter((line): line is string => line !== undefined)
+		.slice(-maxEntries);
+
+	return neutralizeFences(keepTail(lines.join('\n\n'), maxChars));
 }

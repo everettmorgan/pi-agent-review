@@ -10,7 +10,9 @@ const anyStyleToolChoice: ReadonlySet<string> = new Set([
 	'anthropic-messages',
 	'google-generative-ai',
 	'google-vertex',
+	'google-interactions',
 	'bedrock-converse-stream',
+	'pi-messages',
 ]);
 
 export const toolSupportingApis: ReadonlySet<string> = new Set([...openaiStyleToolChoice, ...anyStyleToolChoice]);

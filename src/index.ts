@@ -1,42 +1,34 @@
 import type {ExtensionAPI} from '@earendil-works/pi-coding-agent';
-import {ApprovalLedger} from './approval/approval-ledger.ts';
-import {registerApprovalTool} from './approval/approval-tool.ts';
 import {createAgentReviewCommand} from './command.ts';
 import {configPath, defaultConfig, loadConfigFromPath} from './config.ts';
-import {DenialTracker} from './denial-tracker.ts';
-import {createRuntimeState} from './runtime-state.ts';
-import {registerReviewLog} from './review-log.ts';
-import {getReviewStateFromBranch} from './session-state.ts';
+import {DenialTracker} from './policy/denial-tracker.ts';
+import {createRuntimeState, resetSessionState} from './runtime-state.ts';
 import {createToolCallHandler} from './tool-call-handler.ts';
 import {createToolResultHandler} from './tool-result-handler.ts';
+import {registerReviewLog, updateStatusBar} from './ui/review-log.ts';
+
+async function loadLimits() {
+	const config = await loadConfigFromPath(configPath);
+	return (config.ok ? config.value : defaultConfig).review;
+}
 
 export default function agentReview(pi: ExtensionAPI): void {
 	const state = createRuntimeState();
-	const ledger = new ApprovalLedger();
 
-	const syncFromBranch = (branch: unknown[]) => {
-		state.reviewState = getReviewStateFromBranch(branch);
-		ledger.restoreFromBranch(branch);
-	};
+	pi.on('session_start', async (event, context) => {
+		if (event.reason === 'new' || event.reason === 'resume') {
+			resetSessionState(state, await loadLimits());
+		}
 
-	pi.on('session_start', (_event, context) => {
-		syncFromBranch(context.sessionManager.getBranch());
+		updateStatusBar(context, state);
 	});
 
-	pi.on('session_tree', (_event, context) => {
-		syncFromBranch(context.sessionManager.getBranch());
-	});
-
-	// The circuit breaker is per-turn, so it resets here; session cost is not.
-	pi.on('turn_start', async () => {
-		const config = await loadConfigFromPath(configPath);
-		state.tracker = new DenialTracker((config.ok ? config.value : defaultConfig).review);
+	pi.on('agent_start', async () => {
+		state.tracker = new DenialTracker(await loadLimits());
 	});
 
 	registerReviewLog(pi);
-	registerApprovalTool(pi, ledger);
-	pi.on('tool_call', createToolCallHandler(pi, state, ledger));
+	pi.on('tool_call', createToolCallHandler(pi, state));
 	pi.on('tool_result', createToolResultHandler(pi, state));
-
-	pi.registerCommand('agent-review', createAgentReviewCommand(pi, state));
+	pi.registerCommand('agent-review', createAgentReviewCommand(state));
 }

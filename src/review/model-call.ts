@@ -7,8 +7,9 @@ import {
 } from '@earendil-works/pi-ai';
 import {complete} from '@earendil-works/pi-ai/compat';
 import type {AgentReviewConfig} from '../config.ts';
-import {joinTextParts} from '../shared/content.ts';
-import {errorMessage} from '../shared/guards.ts';
+import {isNonEmptyString} from '../shared/guards.ts';
+import {joinTextParts} from '../shared/messages.ts';
+import type {ParseResult} from './decision.ts';
 import {forcedToolChoice} from './tool-support.ts';
 
 export type ReviewerContext = {
@@ -20,21 +21,46 @@ export type ReviewerContext = {
 	signal?: AbortSignal;
 };
 
-export type ParseResult<T> = {ok: true; value: T} | {ok: false; error: string};
-
-export type ModelCallResult<T> = {ok: true; value: T; cost: number} | {ok: false; error: string; cost: number};
+export type ModelCallResult<T> = {
+	ok: true;
+	value: T;
+	cost: number;
+} | {
+	ok: false;
+	error: string;
+	cost: number;
+	aborted?: boolean;
+};
 
 export type ModelCall<T> = {
 	systemPrompt: string;
 	messages: Message[];
 	tool: Tool;
 	parseToolArguments: (args: unknown) => ParseResult<T>;
-	// Optional fallback when the model answers in prose instead of a tool call.
 	parseTextFallback?: (text: string) => ParseResult<T>;
+};
+
+export type ResolvedReviewerModel = {
+	model: Model<Api>;
+	apiKey?: string;
+	headers?: Record<string, string>;
+};
+
+type ResolveResult = {ok: true; value: ResolvedReviewerModel} | {ok: false; error: string};
+
+type TimeoutHandle = {
+	signal: AbortSignal;
+	isTimedOut: () => boolean;
+	isParentAborted: () => boolean;
+	cleanup: () => void;
 };
 
 function reviewCost(response: {usage?: {cost?: {total?: number}}}): number {
 	return response.usage?.cost?.total ?? 0;
+}
+
+export function formatCost(cost: number): string {
+	return `$${cost < 0.01 ? cost.toFixed(4) : cost.toFixed(2)}`;
 }
 
 export function extractTextResponse(response: {content: Array<{type: string; text?: string}>}): string {
@@ -49,35 +75,11 @@ function selectModel(context: ReviewerContext, config: AgentReviewConfig): Model
 	return context.modelRegistry.find(config.reviewer.provider, config.reviewer.model);
 }
 
-export function createTimeoutSignal(parentSignal: AbortSignal | undefined, timeoutMs: number): {signal: AbortSignal; cleanup: () => void} {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => {
-		controller.abort();
-	}, timeoutMs);
-	const abortFromParent = () => {
-		controller.abort();
-	};
-
-	if (parentSignal?.aborted === true) {
-		controller.abort();
-	} else {
-		parentSignal?.addEventListener('abort', abortFromParent, {once: true});
-	}
-
-	return {
-		signal: controller.signal,
-		cleanup() {
-			clearTimeout(timeout);
-			parentSignal?.removeEventListener('abort', abortFromParent);
-		},
-	};
+function hasUsableHeaders(headers: Record<string, string> | undefined): boolean {
+	return headers !== undefined && Object.keys(headers).length > 0;
 }
 
-type ResolvedModel =
-	| {ok: true; model: Model<Api>; apiKey: string; headers?: Record<string, string>}
-	| {ok: false; error: string};
-
-async function resolveModel(context: ReviewerContext, config: AgentReviewConfig): Promise<ResolvedModel> {
+export async function resolveReviewerModel(context: ReviewerContext, config: AgentReviewConfig): Promise<ResolveResult> {
 	const model = selectModel(context, config);
 	if (model === undefined) {
 		return {ok: false, error: `Reviewer model ${config.reviewer.provider}/${config.reviewer.model} is unavailable.`};
@@ -88,22 +90,71 @@ async function resolveModel(context: ReviewerContext, config: AgentReviewConfig)
 		return {ok: false, error: `Reviewer auth failed: ${auth.error}`};
 	}
 
-	if (auth.apiKey === undefined || auth.apiKey === '') {
+	const hasApiKey = isNonEmptyString(auth.apiKey);
+	if (!hasApiKey && !hasUsableHeaders(auth.headers)) {
 		return {ok: false, error: 'Reviewer API key is missing.'};
 	}
 
 	return {
-		ok: true, model, apiKey: auth.apiKey, headers: auth.headers,
+		ok: true,
+		value: {
+			model,
+			...((hasApiKey) && {apiKey: auth.apiKey}),
+			...((auth.headers !== undefined) && {headers: auth.headers}),
+		},
+	};
+}
+
+export function createTimeoutSignal(parentSignal: AbortSignal | undefined, timeoutMs: number): TimeoutHandle {
+	const controller = new AbortController();
+	let isTimedOut = false;
+	let isParentAborted = false;
+
+	const timeout = setTimeout(() => {
+		isTimedOut = true;
+		controller.abort();
+	}, timeoutMs);
+
+	const abortFromParent = () => {
+		isParentAborted = true;
+		controller.abort();
+	};
+
+	if (parentSignal?.aborted === true) {
+		isParentAborted = true;
+		controller.abort();
+	} else {
+		parentSignal?.addEventListener('abort', abortFromParent, {once: true});
+	}
+
+	return {
+		signal: controller.signal,
+		isTimedOut: () => isTimedOut,
+		isParentAborted: () => isParentAborted,
+		cleanup() {
+			clearTimeout(timeout);
+			parentSignal?.removeEventListener('abort', abortFromParent);
+		},
 	};
 }
 
 type CompleteResponse = Awaited<ReturnType<typeof complete>>;
 
-function parseResponse<T>(response: CompleteResponse, call: ModelCall<T>, cost: number): ModelCallResult<T> {
-	if (response.stopReason === 'error' || response.stopReason === 'aborted') {
-		return {ok: false, error: `Reviewer request failed (${response.stopReason}): ${response.errorMessage ?? 'unknown error'}`, cost};
+function parseAbortedResponse<T>(cost: number, timeout: TimeoutHandle): ModelCallResult<T> {
+	if (timeout.isParentAborted() && !timeout.isTimedOut()) {
+		return {
+			ok: false,
+			error: 'Review aborted.',
+			cost,
+			aborted: true,
+		};
 	}
 
+	const label = timeout.isTimedOut() ? 'timed out' : 'aborted';
+	return {ok: false, error: `Reviewer request ${label}.`, cost};
+}
+
+function parseToolOrText<T>(response: CompleteResponse, call: ModelCall<T>, cost: number): ModelCallResult<T> {
 	const toolCall = response.content.find((part): part is ToolCall => part.type === 'toolCall' && part.name === call.tool.name);
 	if (toolCall !== undefined) {
 		const result = call.parseToolArguments(toolCall.arguments);
@@ -124,15 +175,25 @@ function parseResponse<T>(response: CompleteResponse, call: ModelCall<T>, cost: 
 	};
 }
 
-// One constrained reviewer-model call: resolve and authenticate the model, call
-// it with a single forced decision tool under a timeout, and parse the result.
-export async function callReviewModel<T>(context: ReviewerContext, config: AgentReviewConfig, call: ModelCall<T>): Promise<ModelCallResult<T>> {
-	const resolved = await resolveModel(context, config);
-	if (!resolved.ok) {
-		return {ok: false, error: resolved.error, cost: 0};
+function parseResponse<T>(response: CompleteResponse, call: ModelCall<T>, cost: number, timeout: TimeoutHandle): ModelCallResult<T> {
+	if (response.stopReason === 'aborted') {
+		return parseAbortedResponse(cost, timeout);
 	}
 
-	const timeout = createTimeoutSignal(context.signal, config.review.timeoutMs);
+	if (response.stopReason === 'error') {
+		return {ok: false, error: `Reviewer request failed (error): ${response.errorMessage ?? 'unknown error'}`, cost};
+	}
+
+	return parseToolOrText(response, call, cost);
+}
+
+export async function callResolvedModel<T>(
+	resolved: ResolvedReviewerModel,
+	parentSignal: AbortSignal | undefined,
+	timeoutMs: number,
+	call: ModelCall<T>,
+): Promise<ModelCallResult<T>> {
+	const timeout = createTimeoutSignal(parentSignal, timeoutMs);
 	const toolChoice = forcedToolChoice(resolved.model);
 
 	try {
@@ -140,13 +201,36 @@ export async function callReviewModel<T>(context: ReviewerContext, config: Agent
 			resolved.model,
 			{systemPrompt: call.systemPrompt, messages: call.messages, tools: [call.tool]},
 			{
-				apiKey: resolved.apiKey, headers: resolved.headers, maxTokens: 4096, signal: timeout.signal, ...((toolChoice !== undefined) && {toolChoice}),
+				...((resolved.apiKey !== undefined) && {apiKey: resolved.apiKey}),
+				...((resolved.headers !== undefined) && {headers: resolved.headers}),
+				maxTokens: 4096,
+				signal: timeout.signal,
+				...((toolChoice !== undefined) && {toolChoice}),
 			},
 		);
-		return parseResponse(response, call, reviewCost(response));
+		return parseResponse(response, call, reviewCost(response), timeout);
 	} catch (error: unknown) {
-		return {ok: false, error: `Reviewer request failed: ${errorMessage(error)}`, cost: 0};
+		if (timeout.isParentAborted() && !timeout.isTimedOut()) {
+			return {
+				ok: false,
+				error: 'Review aborted.',
+				cost: 0,
+				aborted: true,
+			};
+		}
+
+		const message = error instanceof Error ? error.message : String(error);
+		return {ok: false, error: `Reviewer request failed: ${message}`, cost: 0};
 	} finally {
 		timeout.cleanup();
 	}
+}
+
+export async function callReviewModel<T>(context: ReviewerContext, config: AgentReviewConfig, call: ModelCall<T>): Promise<ModelCallResult<T>> {
+	const resolved = await resolveReviewerModel(context, config);
+	if (!resolved.ok) {
+		return {ok: false, error: resolved.error, cost: 0};
+	}
+
+	return callResolvedModel(resolved.value, context.signal, config.review.timeoutMs, call);
 }

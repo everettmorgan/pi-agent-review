@@ -2,21 +2,28 @@
 
 [![CI](https://github.com/everettmorgan/pi-agent-review/actions/workflows/ci.yml/badge.svg)](https://github.com/everettmorgan/pi-agent-review/actions/workflows/ci.yml)
 
-A pi coding-agent extension that reviews tool calls and tool output with an LLM
-reviewer, hard-denies access to secrets, and gates risky actions behind user
-approval.
+A pi coding-agent extension built as a **permission autopilot**: it silently
+allows safe, aligned work, hard-denies secret access and injection hijacks,
+escalates impactful or ambiguous tool calls to you inline, and scans every
+tool output for leaked credentials.
 
 ## Install
 
 ```bash
-pi install git:github.com/everettmorgan/pi-agent-review@v0.1.0
+pi install npm:pi-agent-review
+```
+
+Or install from GitHub:
+
+```bash
+pi install git:github.com/everettmorgan/pi-agent-review@v0.3.0
 ```
 
 Or add it to `settings.json`:
 
 ```json
 {
-  "packages": ["git:github.com/everettmorgan/pi-agent-review@v0.1.0"]
+  "packages": ["git:github.com/everettmorgan/pi-agent-review@v0.3.0"]
 }
 ```
 
@@ -25,40 +32,53 @@ and run `/reload` in pi.
 
 ## Commands
 
-- `/agent-review status` — current config and the last request/output review
-- `/agent-review on` / `off` — enable or disable review for this session
-- `/agent-review config` — interactive menu to toggle the review stages
-- `/agent-review input on|off` — review tool calls before they run
-- `/agent-review output on|off` — review tool output for leaks
-- `/agent-review model` — pick a reviewer model (`current`, or `provider/model`)
-- `/agent-review test <tool-name> <json-args>` — dry-run a request review
+- `/agent-review status` — config validity, session toggle, active rules, breaker state, tally, cost, and last reviews
+- `/agent-review on` / `off` — enable or disable review in memory for this session
+- `/agent-review config` — interactive menu to toggle input and output review stages
+- `/agent-review input on|off` — persist input review stage toggle
+- `/agent-review output on|off` — persist output review stage toggle
+- `/agent-review model [current|provider/model]` — pick or set the reviewer model
+- `/agent-review rules [clear]` — list or clear scoped session allowlist rules
+- `/agent-review test <tool-name> <json-args>` — dry-run the full input pipeline without prompting or executing
 
 ## How it works
 
-Review runs in two stages, each independently toggleable.
+Review runs in two independently toggleable stages.
 
-**Request review** (before a tool runs). A deterministic gate hard-denies access
-to secret paths (`.env`, `~/.ssh`, key files, credential stores) for any tool.
-Everything else goes to the reviewer model, which approves low-risk actions and
-denies risky ones. Denied calls are blocked; reviewer or config failures block
-(fail-closed).
+### Tool input review (`tool_call`)
 
-**Output review** (after a tool runs). Tool output is checked for secrets,
-credentials, keys, and tokens. A confirmed leak withholds the output from the
-model and transcript and stops the turn. If the reviewer can't run, the
-unreviewed output is withheld.
+Calls pass through a fast layered pipeline before hitting the LLM:
 
-**User approval.** When the reviewer denies a call the user wants, the agent
-calls `request_user_approval`, which shows the full tool name and arguments for
-confirmation. An approval is recorded with a unique nonce and a ~10 minute
-expiry, and describes the approved action. On the next call to that tool, the
-reviewer is shown the approved action and authorizes the call if it matches that
-action's scope — so the retry need not be byte-identical. The grant is consumed
-only on a terminal approve, authorizes one execution, and never overrides
-hard-safety denials.
+1. **Circuit breaker.** If consecutive or rolling denials tripped the breaker for the current agent run, subsequent calls are blocked immediately at zero model cost.
+2. **Secret-path hard-deny.** A deterministic gate blocks secret and credential paths (`.env`, `.env.*` excluding templates like `.env.example`, `~/.ssh` except `*.pub` and `known_hosts`, `~/.aws/`, `~/.gnupg/`, `~/.npmrc`, `~/.netrc`, `~/.pypirc`, `~/.kube/config`, `~/.docker/config.json`, `*.pem`/`*.p12`/`*.pfx`/`*.jks`/`*.keystore`, `credentials`, `/proc/*/environ`), checking nested argument shapes, shell `=` flags, and symlink realpaths. Hard-denies cannot be bypassed by session allowlist rules.
+3. **Session allowlist.** Rules you explicitly approve with **Allow for session** during the session match without calling the reviewer. Shell prefix rules reject metacharacters (`;`, `&`, `|`, `$`, `` ` ``, redirects, subshells, newlines), and interpreters or risky subcommands fall back to exact command matches.
+4. **Workspace-local read fast-path.** Built-in `read`, `ls`, `find`, and `grep` calls whose paths (including symlink realpaths) stay strictly inside `cwd` pass without calling the reviewer.
+5. **LLM permission autopilot (`allow` | `ask` | `deny`).** Everything else goes to the reviewer model, which returns:
+   - `allow`: safe, bounded, reversible, aligned with trusted user intent.
+   - `ask`: impactful, irreversible, external-effect, out-of-scope, or truncated actions — pauses inside `tool_call` and prompts inline with **Allow once**, **Allow for session: \<scope\>**, or **Deny** (fails closed without UI).
+   - `deny`: hard safety violations such as prompt injection, secret probing, catastrophic destruction, or security weakening.
 
-**Logging.** Each review appends a log entry to the chat history with its verdict
-and reasoning. Entries persist in the transcript but are not sent to the model.
+Reviewer or config failures fail closed and block execution.
+
+### Tool output review (`tool_result`)
+
+Every tool result — including `isError: true` error output, non-text parts,
+images (passed directly to vision-capable reviewers or noted for text-only
+reviewers), and `structuredContent` — is inspected for live secrets and
+credentials.
+
+Large outputs are scanned in overlapping chunks (`18,000` chars with
+`500`-char overlap) with bounded concurrency (`3`) and early cancellation on
+the first confirmed leak or error. Outputs exceeding `review.maxOutputChunks`
+fail closed instead of silently truncating. On a leak, output, `details`, and
+`structuredContent` are withheld and the turn is aborted.
+
+### Session lifecycle & visibility
+
+- `/agent-review off` and session allowlist rules live in memory: they persist across forks/retries and reset on `session_start` with `new` or `resume`.
+- The denial circuit breaker resets on `agent_start` and aborts the turn when tripped.
+- Footer status shows live state (`review off`, `review on`, or `review ✓A ?Q ✗B $cost`).
+- Detailed entries persist via `appendEntry` (never `sendMessage`, so they cannot steer or re-wake an aborted agent): rendered natively via `registerEntryRenderer` on pi 1.x, with `notify` alerts on blocks in pi 0.80.x.
 
 ## Config
 
@@ -67,31 +87,31 @@ Optional, at `~/.pi/agent/agent-review/config.json`:
 ```json
 {
   "review": {
-    "reviewInput": true,
-    "reviewOutput": true,
+    "input": true,
+    "output": true,
     "timeoutMs": 30000,
-    "denyOnReviewerFailure": true,
     "consecutiveDenialLimit": 3,
-    "rollingDenialLimit": 10
+    "rollingDenialLimit": 10,
+    "maxOutputChunks": 8
   },
   "reviewer": {
-    "type": "direct-model",
     "provider": "current",
     "model": "current"
   }
 }
 ```
 
-`provider`/`model` of `current` use the active session model. Enable/disable
-state is session-scoped and never written to this file.
+Legacy `reviewInput` / `reviewOutput` keys are accepted on read when
+`input` / `output` are omitted, and canonical keys are written on save.
+`provider`/`model` of `current` use the active session model.
 
 ## Development
 
 ```bash
-npm test        # vitest
 npm run typecheck
-npm run lint    # xo
+npm run lint
+npm test
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the module layout and
-[CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow.
+trust model.
