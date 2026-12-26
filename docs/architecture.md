@@ -37,18 +37,18 @@ tool_result (text, isError, images, structuredContent)
 
 Top level (`src/`):
 
-- `index.ts` — registers CLI flags (`--agent-review`, `--no-agent-review`, `--agent-review-model`), `PI_AGENT_REVIEW_MODEL`, toggle shortcut (`ctrl+shift+a`), `sessionId`, `session_start`, `agent_start`, `tool_call`, `tool_result`, review log, and `/agent-review`.
+- `index.ts` — registers CLI flags (`--auto-guard`, `--no-auto-guard`, `--auto-guard-model`), `PI_AUTO_GUARD_MODEL` (fallback `PI_AGENT_REVIEW_MODEL`), toggle shortcut (`ctrl+shift+a`), `sessionId`, `session_start`, `agent_start`, `tool_call`, `tool_result`, review log, and `/auto-guard`.
 - `tool-call-handler.ts` — layered request pipeline (Layers 0–3), inline escalation, and optional redacted audit logging.
 - `tool-result-handler.ts` — `outputMode` router (`off` / `deterministic` / `hybrid` / `all`), fail-closed withholding, and audit logging.
-- `command.ts` — `/agent-review` subcommands (`status`, `setup`, `on`, `off`, `config`, `input`, `output`, `model`, `rules`, Layer 0–2 dry-run `test`).
-- `config.ts` — strict load/validate/persist for `<agentDir>/agent-review/config.json` (`PI_CODING_AGENT_DIR`-aware) and trust-gated anti-weakening `.pi/agent-review.json` merge preserving explicit field presence.
+- `command.ts` — `/auto-guard` subcommands (`status`, `setup`, `on`, `off`, `config`, `input`, `output`, `model`, `rules`, Layer 0–2 dry-run `test`).
+- `config.ts` — strict load/validate/persist for `<agentDir>/auto-guard/config.json` (`PI_CODING_AGENT_DIR`-aware, read-only fallback to legacy `<agentDir>/agent-review/config.json`) and trust-gated anti-weakening `.pi/auto-guard.json` merge (read-only fallback to `.pi/agent-review.json`) preserving explicit field presence.
 - `runtime-state.ts` — in-memory per-session toggle, CLI/env overrides, `sessionId`, allowlist, latching tracker, tally, cost, and last reviews.
 
 `src/policy/`:
 
 - `path-normalize.ts` — dual-form lexical + ancestor-rebuilt realpath normalization, decorator stripping (`@`, `file://`, quotes, Unicode spaces), `~`/`$HOME` expansion, system temp dirs, and git common dir helper.
 - `shell-parse.ts` — zero-dep shell tokenizer with ANSI-C `$'...'` decoding, wrapper unwrapping (`env`, `sudo`, `timeout`, etc.), redirect capture, and recursive `bash -c` unwrapping up to depth 3.
-- `self-protection.ts` — Layer 0 un-disableable guard protecting `auth.json`, safety configs, extensions, `npm/`, `.git/hooks`, `.git/config`, `.gitmodules`, and installed extension root.
+- `self-protection.ts` — Layer 0 un-disableable guard protecting `auth.json`, safety configs (`auto-guard` and legacy `agent-review`), extensions, `npm/`, `.git/hooks`, `.git/config`, `.gitmodules`, and installed extension root.
 - `secret-gate.ts` — recursive, symlink-aware, template-excluding hard-deny gate exporting `isSecretPath` and `checkSecretGate`.
 - `danger-floor.ts` — configurable catastrophic-command, remote-pipe-to-shell, broad `chmod 777`, and persistence blocker.
 - `user-rules.ts` — regex compilation/matching (raw + normalized paths), `denyPaths` bidirectional prefix matching, and non-builtin-only `ignoreTools`.
@@ -60,7 +60,7 @@ Top level (`src/`):
 `src/review/`:
 
 - `native-classifier.ts` — runtime-detected Pi 1.x `findOfType("classifier")` + `classify()` adapter.
-- `model-call.ts` — `byProvider` + `fallbacks` candidate chain, `modelRegistry.complete` preference with `@earendil-works/pi-ai/compat` fallback, `cacheRetention: "short"`, dedicated `sessionId`, `disableThinkingOptions`, timeout vs. parent-abort distinction.
+- `model-call.ts` — `byProvider` + `fallbacks` candidate chain, `modelRegistry.complete` preference with `@earendil-works/pi-ai/compat` fallback, `cacheRetention: "short"`, dedicated `sessionId` (`auto-guard:default`), `disableThinkingOptions`, timeout vs. parent-abort distinction.
 - `input-reviewer.ts` — permission autopilot prompt (`allowIntents`/`denyIntents`, zero-plaintext `denyPaths` hint), native classifier + `minConfidence` cascade that never relaxes `ask`/`deny` to `allow`, truncated-argument warning.
 - `output-reviewer.ts` — overlapping chunked multimodal output inspector with bounded concurrency and early abort on leak.
 - `payload.ts` — fence neutralization, middle truncation, tail slicing, overlapping chunking.
@@ -71,13 +71,13 @@ Top level (`src/`):
 
 `src/audit/`:
 
-- `audit-log.ts` — opt-in secret-redacted JSONL writer under `<agentDir>/agent-review/audit/<sessionId>.jsonl` with 20-file retention.
+- `audit-log.ts` — opt-in secret-redacted JSONL writer under `<agentDir>/auto-guard/audit/<sessionId>.jsonl` with 20-file retention.
 
 `src/ui/`:
 
 - `escalation.ts` — ANSI/control-sanitized inline `ui.select` (+ optional `ui.input` for `Deny with note...`), hardened `deriveProjectRulePattern`, `promptTimeoutMs`, and Pi 1.x `blockedKind: "permission"`.
 - `pickers.ts` — config stage menu, `outputMode` picker, and model picker listing `[classifier]` models when available.
-- `review-log.ts` — always persists via `appendEntry` (never `sendMessage`), registering `registerEntryRenderer` on Pi 1.x and using `context.ui.notify` for blocks on Pi 0.80.x, plus footer status bar formatting.
+- `review-log.ts` — always persists via `appendEntry` (never `sendMessage`), registering `registerEntryRenderer` on Pi 1.x and using `context.ui.notify` for blocks on Pi 0.80.x, plus footer status bar formatting (`guard on` / `guard off`).
 
 `src/shared/`:
 
@@ -89,7 +89,7 @@ Top level (`src/`):
 - Only direct user messages and `ask_user_question` answers inside `Trusted user intent` authorize actions; `<untrusted_transcript>`, `<untrusted_tool_call>`, and `<untrusted_tool_output>` carry zero authority.
 - User approval is handled strictly inline inside `tool_call` via `context.ui.select`; the agent never mediates or relays approvals.
 - Layer 0 self-protection, secret-path gate, and `danger-floor` (when enabled) run before any allowlist or user allow rule.
-- `.pi/agent-review.json` is only loaded when Pi reports the project trusted, and omitted fields never override global settings.
+- `.pi/auto-guard.json` (and legacy `.pi/agent-review.json`) is only loaded when Pi reports the project trusted, and omitted fields never override global settings.
 
 ## Pi Version Compatibility
 

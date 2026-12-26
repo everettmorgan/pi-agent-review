@@ -4,7 +4,7 @@ import {formatCost} from '../review/model-call.ts';
 import type {RuntimeState} from '../runtime-state.ts';
 import {isRecord} from '../shared/guards.ts';
 
-export const reviewLogEntryType = 'agent-review-log';
+export const reviewLogEntryType = 'auto-guard-log';
 
 export type ReviewLogEntry = {
 	summary: string;
@@ -33,7 +33,7 @@ type EntryRendererHost = {
 	registerEntryRenderer?: (customType: string, renderer: EntryRendererFn) => void;
 };
 
-const statusKey = 'agent-review';
+const statusKey = 'auto-guard';
 
 function getEntryRendererHost(pi: ExtensionAPI): ((customType: string, renderer: EntryRendererFn) => void) | undefined {
 	const candidate = pi as unknown as EntryRendererHost;
@@ -51,7 +51,7 @@ function renderEntryText(data: ReviewLogEntry | undefined, expanded: boolean): s
 		return '';
 	}
 
-	return expanded ? data.detail : `Agent Review: ${data.summary} (ctrl+o for details)`;
+	return expanded ? data.detail : `Auto Guard: ${data.summary} (ctrl+o for details)`;
 }
 
 export function registerReviewLog(pi: ExtensionAPI): void {
@@ -76,18 +76,18 @@ export function recordReviewLog(pi: ExtensionAPI, context: StatusContext, entry:
 	});
 
 	if (getEntryRendererHost(pi) === undefined && entry.kind === 'block' && context.hasUI) {
-		context.ui.notify(`Agent Review: ${entry.summary}`, 'warning');
+		context.ui.notify(`Auto Guard: ${entry.summary}`, 'warning');
 	}
 }
 
 function formatStatusText(state: RuntimeState): string {
 	if (!state.isReviewEnabled) {
-		return 'review off';
+		return 'guard off';
 	}
 
 	const {allowed, asked, blocked} = state.tally;
 	if (allowed === 0 && asked === 0 && blocked === 0) {
-		return 'review on';
+		return 'guard on';
 	}
 
 	const parts = [`✓${String(allowed)}`];
@@ -96,7 +96,7 @@ function formatStatusText(state: RuntimeState): string {
 	}
 
 	parts.push(`✗${String(blocked)}`, formatCost(state.sessionCost));
-	return `review ${parts.join(' ')}`;
+	return `guard ${parts.join(' ')}`;
 }
 
 export function updateStatusBar(context: StatusContext, state: RuntimeState): void {

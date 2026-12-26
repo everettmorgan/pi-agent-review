@@ -8,7 +8,7 @@ import {
 	type ToolCall,
 } from '@earendil-works/pi-ai';
 import {complete as compatComplete} from '@earendil-works/pi-ai/compat';
-import {parseModelSpec, type AgentReviewConfig} from '../config.ts';
+import {parseModelSpec, type AutoGuardConfig} from '../config.ts';
 import {isNonEmptyString} from '../shared/guards.ts';
 import {joinTextParts} from '../shared/messages.ts';
 import type {ParseResult} from './decision.ts';
@@ -64,7 +64,7 @@ type TimeoutHandle = {
 
 type CompleteResponse = Awaited<ReturnType<typeof compatComplete>>;
 
-const reviewerSessionId = 'agent-review:default';
+const reviewerSessionId = 'auto-guard:default';
 
 function reviewCost(response: {usage?: {cost?: {total?: number}}}): number {
 	return response.usage?.cost?.total ?? 0;
@@ -78,7 +78,7 @@ export function extractTextResponse(response: {content: Array<{type: string; tex
 	return joinTextParts(response.content).trim();
 }
 
-export function buildCandidateSpecs(context: ReviewerContext, config: AgentReviewConfig): ModelSpec[] {
+export function buildCandidateSpecs(context: ReviewerContext, config: AutoGuardConfig): ModelSpec[] {
 	const specs: ModelSpec[] = [];
 	const seen = new Set<string>();
 	const pushUnique = (spec: ModelSpec) => {
@@ -148,7 +148,7 @@ export async function resolveModelSpec(context: ReviewerContext, spec: ModelSpec
 	};
 }
 
-export async function resolveReviewerModel(context: ReviewerContext, config: AgentReviewConfig): Promise<ResolveResult> {
+export async function resolveReviewerModel(context: ReviewerContext, config: AutoGuardConfig): Promise<ResolveResult> {
 	const specs = buildCandidateSpecs(context, config);
 	const errors: string[] = [];
 	for (const spec of specs) {
@@ -301,7 +301,7 @@ export async function callResolvedModel<T>(
 
 export async function callReviewModel<T>(
 	context: ReviewerContext,
-	config: AgentReviewConfig,
+	config: AutoGuardConfig,
 	call: ModelCall<T>,
 	specsOverride?: ModelSpec[],
 ): Promise<ModelCallResult<T>> {

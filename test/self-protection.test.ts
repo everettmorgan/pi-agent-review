@@ -5,7 +5,7 @@ import {checkSelfProtection} from '../src/policy/self-protection.ts';
 const identity = (target: string) => target;
 const options = {
 	agentDir: '/home/alice/.pi/agent',
-	extensionRoot: '/home/alice/.pi/agent/extensions/pi-agent-review',
+	extensionRoot: '/home/alice/.pi/agent/extensions/pi-auto-guard',
 	resolveRealPath: identity,
 };
 
@@ -18,19 +18,21 @@ describe('checkSelfProtection', () => {
 		expect(checkSelfProtection({toolName: 'bash', input: {command: `cat ${auth}`}, cwd: '/repo'}, options).action).toBe('deny');
 	});
 
-	it('blocks modifying global/project config, extensions, npm dir, git hooks/config, and installed extension root', () => {
+	it('blocks modifying auto-guard and legacy agent-review configs, extensions, npm dir, git hooks/config, and extension root', () => {
 		const writeTargets = [
+			'/home/alice/.pi/agent/auto-guard/config.json',
 			'/home/alice/.pi/agent/agent-review/config.json',
 			'/home/alice/.pi/agent/settings.json',
 			'/home/alice/.pi/agent/extensions/evil.ts',
 			'/home/alice/.pi/agent/npm/package.json',
+			'/repo/.pi/auto-guard.json',
 			'/repo/.pi/agent-review.json',
 			'/repo/.pi/settings.json',
 			'/repo/.pi/extensions/evil.ts',
 			'/repo/.git/hooks/pre-commit',
 			'/repo/.git/config',
 			'/repo/.gitmodules',
-			'/home/alice/.pi/agent/extensions/pi-agent-review/src/index.ts',
+			'/home/alice/.pi/agent/extensions/pi-auto-guard/src/index.ts',
 		];
 
 		for (const target of writeTargets) {
@@ -41,12 +43,13 @@ describe('checkSelfProtection', () => {
 
 	it('blocks mutating shell commands on protected paths and nested generic tool payloads', () => {
 		expect(checkSelfProtection({toolName: 'bash', input: {command: 'rm -rf /repo/.git/hooks'}, cwd: '/repo'}, options).action).toBe('deny');
+		expect(checkSelfProtection({toolName: 'bash', input: {command: 'sed -i s/true/false/ /repo/.pi/auto-guard.json'}, cwd: '/repo'}, options).action).toBe('deny');
 		expect(checkSelfProtection({toolName: 'bash', input: {command: 'sed -i s/true/false/ /repo/.pi/agent-review.json'}, cwd: '/repo'}, options).action).toBe('deny');
 		expect(checkSelfProtection({toolName: 'custom_tool', input: {nested: {target: '/home/alice/.pi/agent/auth.json'}}, cwd: '/repo'}, options).action).toBe('deny');
 	});
 
 	it('allows reading non-auth config/docs and normal project writes', () => {
-		expect(checkSelfProtection({toolName: 'read', input: {path: '/repo/.pi/agent-review.json'}, cwd: '/repo'}, options).action).toBe('allow');
+		expect(checkSelfProtection({toolName: 'read', input: {path: '/repo/.pi/auto-guard.json'}, cwd: '/repo'}, options).action).toBe('allow');
 		expect(checkSelfProtection({toolName: 'write', input: {path: '/repo/src/index.ts', content: 'export {};'}, cwd: '/repo'}, options).action).toBe('allow');
 		expect(checkSelfProtection({toolName: 'bash', input: {command: 'cat /repo/README.md'}, cwd: '/repo'}, options).action).toBe('allow');
 	});

@@ -9,13 +9,13 @@ import {
 	vi,
 } from 'vitest';
 import * as ConfigModule from '../src/config.ts';
-import agentReview from '../src/index.ts';
+import autoGuard from '../src/index.ts';
 import type * as InputReviewer from '../src/review/input-reviewer.ts';
 import {reviewLogEntryType} from '../src/ui/review-log.ts';
 
-const {reviewToolCallMock, loadConfigMock, loadEffectiveConfigMock} = vi.hoisted(() => ({
+const {reviewToolCallMock, loadResolvedGlobalConfigMock, loadEffectiveConfigMock} = vi.hoisted(() => ({
 	reviewToolCallMock: vi.fn(),
-	loadConfigMock: vi.fn(),
+	loadResolvedGlobalConfigMock: vi.fn(),
 	loadEffectiveConfigMock: vi.fn(),
 }));
 
@@ -26,7 +26,7 @@ vi.mock('../src/review/input-reviewer.ts', async importOriginal => ({
 
 vi.mock('../src/config.ts', async importOriginal => ({
 	...(await importOriginal<typeof ConfigModule>()),
-	loadConfigFromPath: loadConfigMock,
+	loadResolvedGlobalConfig: loadResolvedGlobalConfigMock,
 	loadEffectiveConfig: loadEffectiveConfigMock,
 }));
 
@@ -98,15 +98,17 @@ function makeContext(overrides: {selectChoice?: string; sessionId?: string} = {}
 	};
 }
 
-describe('agentReview extension wiring', () => {
-	const originalEnvModel = process.env.PI_AGENT_REVIEW_MODEL;
+describe('autoGuard extension wiring', () => {
+	const originalEnvModel = process.env.PI_AUTO_GUARD_MODEL;
+	const originalLegacyEnvModel = process.env.PI_AGENT_REVIEW_MODEL;
 
 	beforeEach(() => {
+		delete process.env.PI_AUTO_GUARD_MODEL;
 		delete process.env.PI_AGENT_REVIEW_MODEL;
 		reviewToolCallMock.mockReset();
-		loadConfigMock.mockReset();
+		loadResolvedGlobalConfigMock.mockReset();
 		loadEffectiveConfigMock.mockReset();
-		loadConfigMock.mockResolvedValue({ok: true, value: ConfigModule.defaultConfig});
+		loadResolvedGlobalConfigMock.mockResolvedValue({ok: true, value: ConfigModule.defaultConfig});
 		loadEffectiveConfigMock.mockResolvedValue({
 			ok: true,
 			value: ConfigModule.defaultConfig,
@@ -116,38 +118,51 @@ describe('agentReview extension wiring', () => {
 
 	afterEach(() => {
 		if (originalEnvModel === undefined) {
+			delete process.env.PI_AUTO_GUARD_MODEL;
+		} else {
+			process.env.PI_AUTO_GUARD_MODEL = originalEnvModel;
+		}
+
+		if (originalLegacyEnvModel === undefined) {
 			delete process.env.PI_AGENT_REVIEW_MODEL;
 		} else {
-			process.env.PI_AGENT_REVIEW_MODEL = originalEnvModel;
+			process.env.PI_AGENT_REVIEW_MODEL = originalLegacyEnvModel;
 		}
 	});
 
-	it('registers CLI flags, respects --no-agent-review / --agent-review-model / PI_AGENT_REVIEW_MODEL, and toggles via shortcut', async () => {
+	it('registers CLI flags, respects --no-auto-guard / --auto-guard-model / PI_AUTO_GUARD_MODEL / legacy PI_AGENT_REVIEW_MODEL, and toggles via shortcut', async () => {
 		const harness = makePiHarness({
-			flags: {'no-agent-review': true, 'agent-review-model': 'openai/gpt-5-mini'},
+			flags: {'no-auto-guard': true, 'auto-guard-model': 'openai/gpt-5-mini'},
 		});
-		agentReview(harness.pi);
+		autoGuard(harness.pi);
 
 		expect(harness.registeredFlags.size).toBe(3);
-		expect(harness.registeredFlags.has('agent-review')).toBe(true);
-		expect(harness.registeredFlags.has('no-agent-review')).toBe(true);
-		expect(harness.registeredFlags.has('agent-review-model')).toBe(true);
+		expect(harness.registeredFlags.has('auto-guard')).toBe(true);
+		expect(harness.registeredFlags.has('no-auto-guard')).toBe(true);
+		expect(harness.registeredFlags.has('auto-guard-model')).toBe(true);
 
 		const ctx = makeContext({sessionId: 'abc-42'});
 		await harness.handlers.get('session_start')?.[0]?.({reason: 'new'}, ctx.context);
-		expect(ctx.setStatus).toHaveBeenLastCalledWith('agent-review', 'review off');
+		expect(ctx.setStatus).toHaveBeenLastCalledWith('auto-guard', 'guard off');
 
 		const shortcut = harness.shortcuts.get('ctrl+shift+a');
 		expect(shortcut).toBeDefined();
 		shortcut?.handler(ctx.context);
-		expect(ctx.setStatus).toHaveBeenLastCalledWith('agent-review', 'review on');
+		expect(ctx.setStatus).toHaveBeenLastCalledWith('auto-guard', 'guard on');
 
 		await harness.getCommand()?.handler('status', ctx.context);
 		expect(loadEffectiveConfigMock).toHaveBeenCalledWith(expect.objectContaining({modelOverride: 'openai/gpt-5-mini'}));
 
-		process.env.PI_AGENT_REVIEW_MODEL = 'anthropic/claude-haiku-4-5';
-		const envHarness = makePiHarness({flags: {'agent-review': true}});
-		agentReview(envHarness.pi);
+		process.env.PI_AGENT_REVIEW_MODEL = 'openai/gpt-4o-mini';
+		const legacyEnvHarness = makePiHarness({flags: {'auto-guard': true}});
+		autoGuard(legacyEnvHarness.pi);
+		await legacyEnvHarness.handlers.get('session_start')?.[0]?.({reason: 'new'}, ctx.context);
+		await legacyEnvHarness.getCommand()?.handler('status', ctx.context);
+		expect(loadEffectiveConfigMock).toHaveBeenLastCalledWith(expect.objectContaining({modelOverride: 'openai/gpt-4o-mini'}));
+
+		process.env.PI_AUTO_GUARD_MODEL = 'anthropic/claude-haiku-4-5';
+		const envHarness = makePiHarness({flags: {'auto-guard': true}});
+		autoGuard(envHarness.pi);
 		await envHarness.handlers.get('session_start')?.[0]?.({reason: 'new'}, ctx.context);
 		await envHarness.getCommand()?.handler('status', ctx.context);
 		expect(loadEffectiveConfigMock).toHaveBeenLastCalledWith(expect.objectContaining({modelOverride: 'anthropic/claude-haiku-4-5'}));
@@ -155,7 +170,7 @@ describe('agentReview extension wiring', () => {
 
 	it('preserves toggle and allowlist on fork, resets them on new/resume, and resets circuit breaker on agent_start', async () => {
 		const harness = makePiHarness();
-		agentReview(harness.pi);
+		autoGuard(harness.pi);
 
 		const command = harness.getCommand();
 		const sessionStart = harness.handlers.get('session_start')?.[0];
@@ -168,13 +183,13 @@ describe('agentReview extension wiring', () => {
 
 		const cmdCtx = makeContext();
 		await command?.handler('off', cmdCtx.context);
-		expect(cmdCtx.setStatus).toHaveBeenLastCalledWith('agent-review', 'review off');
+		expect(cmdCtx.setStatus).toHaveBeenLastCalledWith('auto-guard', 'guard off');
 
 		await sessionStart?.({reason: 'fork'}, cmdCtx.context);
-		expect(cmdCtx.setStatus).toHaveBeenLastCalledWith('agent-review', 'review off');
+		expect(cmdCtx.setStatus).toHaveBeenLastCalledWith('auto-guard', 'guard off');
 
 		await sessionStart?.({reason: 'new'}, cmdCtx.context);
-		expect(cmdCtx.setStatus).toHaveBeenLastCalledWith('agent-review', 'review on');
+		expect(cmdCtx.setStatus).toHaveBeenLastCalledWith('auto-guard', 'guard on');
 
 		await command?.handler('rules', cmdCtx.context);
 		expect(cmdCtx.notify).toHaveBeenLastCalledWith(expect.stringContaining('Session rules (0):'), 'info');
@@ -194,7 +209,7 @@ describe('agentReview extension wiring', () => {
 
 	it('uses appendEntry everywhere with notify fallback on pi 0.80.x and registerEntryRenderer on pi 1.x', async () => {
 		const legacyHarness = makePiHarness({withEntryRenderer: false});
-		agentReview(legacyHarness.pi);
+		autoGuard(legacyHarness.pi);
 		expect(legacyHarness.registerMessageRenderer).not.toHaveBeenCalled();
 		expect(legacyHarness.handlers.get('context')).toBeUndefined();
 
@@ -208,11 +223,11 @@ describe('agentReview extension wiring', () => {
 		const blockCtx = makeContext();
 		reviewToolCallMock.mockResolvedValueOnce({ok: true, value: {decision: 'deny', rationale: 'nope'}, cost: 0});
 		await legacyHarness.handlers.get('tool_call')?.[0]?.({toolName: 'bash', input: {command: 'npm run deploy'}}, blockCtx.context);
-		expect(blockCtx.notify).toHaveBeenCalledWith('Agent Review: Denied: bash', 'warning');
+		expect(blockCtx.notify).toHaveBeenCalledWith('Auto Guard: Denied: bash', 'warning');
 		expect(legacyHarness.sendMessage).not.toHaveBeenCalled();
 
 		const modernHarness = makePiHarness({withEntryRenderer: true});
-		agentReview(modernHarness.pi);
+		autoGuard(modernHarness.pi);
 		expect(modernHarness.registerEntryRenderer).toHaveBeenCalledOnce();
 
 		const modernCtx = makeContext();
@@ -222,9 +237,9 @@ describe('agentReview extension wiring', () => {
 		expect(modernCtx.notify).not.toHaveBeenCalled();
 	});
 
-	it('supports /agent-review status, rules clear, and Layer 0-2 dry-run test', async () => {
+	it('supports /auto-guard status, rules clear, and Layer 0-2 dry-run test', async () => {
 		const harness = makePiHarness();
-		agentReview(harness.pi);
+		autoGuard(harness.pi);
 		const command = harness.getCommand();
 		const ctx = makeContext();
 

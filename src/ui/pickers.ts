@@ -1,4 +1,4 @@
-import type {AgentReviewConfig, OutputMode, ReviewScope} from '../config.ts';
+import type {AutoGuardConfig, OutputMode, ReviewScope} from '../config.ts';
 import {isModelSupportingTools} from '../review/tool-support.ts';
 
 type SelectUiContext = {
@@ -67,7 +67,7 @@ function applyMenuChoice(scope: Required<ReviewScope>, options: string[], choice
 	}
 }
 
-export async function openConfigMenu(context: SelectUiContext, config: AgentReviewConfig): Promise<ReviewScope | undefined> {
+export async function openConfigMenu(context: SelectUiContext, config: AutoGuardConfig): Promise<ReviewScope | undefined> {
 	const scope: Required<ReviewScope> = {
 		input: config.review.input,
 		output: config.review.output,
@@ -79,7 +79,7 @@ export async function openConfigMenu(context: SelectUiContext, config: AgentRevi
 	for (;;) {
 		const options = menuOptions(scope);
 		// eslint-disable-next-line no-await-in-loop
-		const choice = await context.ui.select('Agent Review settings', options);
+		const choice = await context.ui.select('Auto Guard settings', options);
 		if (choice === undefined || choice === doneOption) {
 			return {...scope, output: scope.outputMode !== 'off'};
 		}
@@ -108,7 +108,7 @@ async function listClassifierSpecs(registry: ModelPickerContext['modelRegistry']
 	}
 }
 
-export async function openModelPicker(context: ModelPickerContext, config: AgentReviewConfig): Promise<string | undefined> {
+export async function openModelPicker(context: ModelPickerContext, config: AutoGuardConfig): Promise<string | undefined> {
 	const classifierSpecs = await listClassifierSpecs(context.modelRegistry);
 	const available = context.modelRegistry.getAvailable();
 	const toolCapable = available.filter(model => isModelSupportingTools(model));
